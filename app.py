@@ -2,100 +2,67 @@
 app.py  —  AI PM Assistant  (refactored)
 Architecture:
   • Login / Register via storage.py (SQLite)
-  • 3 main tabs: Knowledge Hub | Meeting Assistant | Risk Analyzer
-  • Sidebar: New Chat (per tab) + chat list + Settings + Prompt Library
-  • All chats, messages and prompts persisted to SQLite
-  • Vector DBs (FAISS) are in-memory only (not serialisable); file *names* are persisted
+  • Project Workspace: Meeting → Tasks → Effort & Risk → Export
+  • ITSM Data Analyst remains a separate tool
+  • Local inference through the existing Ollama background service
 """
 
+import json
+from pathlib import Path
+from typing import Dict, List
 import streamlit as st
 import uuid
 
 from datetime import datetime
 
 import storage as db
-from rag_core import load_uploaded_documents, create_vector_db, ask_rag, ask_general, ask_with_context
 from meeting_analysis import summarize_meeting, read_uploaded_file
 from risk_analysis import analyze_risk, read_uploaded_file as risk_read_file
 from task_extraction import extract_tasks
 from effort_estimation import estimate_effort
+from project_report import build_excel, build_pdf, strip_bullet
 
 import pandas as pd
 from io import BytesIO
 import re
+import itsm_agent
+
+def _parse_fields(text, mapping):
+    """Parse 'Label: value' task blocks. The first label starts a new record.
+
+    List markers ("•", "-", "*") and markdown bold are ignored so the common
+    variations of the model output are still read correctly.
+    """
+    rows, current = [], {}
+    first_label = next(iter(mapping))
+    for line in (text or "").split("\n"):
+        plain = strip_bullet(line)
+        for label, column in mapping.items():
+            if plain.lower().startswith(label.lower() + ":"):
+                if label == first_label and current:
+                    rows.append(current)
+                    current = {}
+                current[column] = plain[len(label) + 1:].strip()
+                break
+    if current:
+        rows.append(current)
+    return pd.DataFrame(rows)
+
 
 def parse_tasks_to_df(text):
-    tasks = []
-    current = {}
-
-    for line in text.split("\n"):
-        line = line.strip()
-
-        if line.startswith("• Name:"):
-            if current:
-                tasks.append(current)
-                current = {}
-            current["Name"] = line.replace("• Name:", "").strip()
-
-        elif line.startswith("• Description:"):
-            current["Description"] = line.replace("• Description:", "").strip()
-
-        elif line.startswith("• Priority:"):
-            current["Priority"] = line.replace("• Priority:", "").strip()
-
-        elif line.startswith("• Type:"):
-            current["Type"] = line.replace("• Type:", "").strip()
-
-        elif line.startswith("• Dependencies:"):
-            current["Dependencies"] = line.replace("• Dependencies:", "").strip()
-
-        elif line.startswith("• Assignee:"):
-            current["Assignee"] = line.replace("• Assignee:", "").strip()
-
-    if current:
-        tasks.append(current)
-
-    return pd.DataFrame(tasks)
+    return _parse_fields(text, {
+        "Name": "Name", "Description": "Description", "Priority": "Priority",
+        "Type": "Type", "Dependencies": "Dependencies", "Assignee": "Assignee",
+    })
 
 
 def parse_effort_to_df(text):
-    tasks = []
-    current = {}
-
-    for line in text.split("\n"):
-        line = line.strip()
-
-        if line.startswith("• Name:"):
-            if current:
-                tasks.append(current)
-                current = {}
-            current["Name"] = line.replace("• Name:", "").strip()
-
-        elif line.startswith("• Estimated Hours:"):
-            current["Hours"] = line.replace("• Estimated Hours:", "").strip()
-
-        elif line.startswith("• Rate:"):
-            current["Rate"] = line.replace("• Rate:", "").strip()
-
-        elif line.startswith("• Total Cost:"):
-            current["Total Cost"] = line.replace("• Total Cost:", "").strip()
-
-        elif line.startswith("• Complexity:"):
-            current["Complexity"] = line.replace("• Complexity:", "").strip()
-
-        elif line.startswith("• Contingency:"):
-            current["Contingency"] = line.replace("• Contingency:", "").strip()
-
-        elif line.startswith("• Final Cost:"):
-            current["Final Cost"] = line.replace("• Final Cost:", "").strip()
-
-        elif line.startswith("• Assigned Role:"):
-            current["Assigned Role"] = line.replace("• Assigned Role:", "").strip()
-
-    if current:
-        tasks.append(current)
-
-    return pd.DataFrame(tasks)
+    return _parse_fields(text, {
+        "Name": "Name", "Estimated Hours": "Hours", "Rate": "Rate",
+        "Total Cost": "Total Cost", "Complexity": "Complexity",
+        "Contingency": "Contingency", "Final Cost": "Final Cost",
+        "Assigned Role": "Assigned Role",
+    })
 
 
 def df_to_excel(df):
@@ -155,6 +122,9 @@ _def("model_name",    "mistral")
 _def("font_size",     15)
 _def("accent_color",  "#4F8EF7")
 _def("sidebar_color", "#1C2333")
+_def("show_data_agent", False)   # show Data Analyst Agent overlay
+_def("itsm_report_ready", False)  # report has been generated
+
 
 
 # ──────────────────────────────────────────────────────────
@@ -177,6 +147,22 @@ html, body, [class*="css"] {{
 section[data-testid="stSidebar"] > div:first-child {{
     background: {sb};
     padding-top: 0.8rem;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+}}
+section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {{
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+}}
+section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] > div {{
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+}}
+section[data-testid="stSidebar"] .st-key-simple_logout {{
+    margin-top: auto;
 }}
 section[data-testid="stSidebar"] label,
 section[data-testid="stSidebar"] p,
@@ -364,6 +350,11 @@ def _load_user_session(user: dict):
     st.session_state.font_size     = s["font_size"]
     st.session_state.accent_color  = s["accent_color"]
     st.session_state.sidebar_color = s["sidebar_color"]
+    # Restore the saved Project Workspace workflow (drop stale text-area state)
+    st.session_state["wf"] = db.load_workflow(user["id"])
+    for _k in ["wf_meeting_source", "wf_meeting_report", "wf_tasks_review",
+               "wf_effort_report", "wf_risk_report"]:
+        st.session_state.pop(_k, None)
     # Load chats
     st.session_state.chat_list = db.load_chats(user["id"])
     if st.session_state.chat_list:
@@ -377,6 +368,7 @@ TAB_LABELS = {
     "knowledge": "📄 Knowledge",
     "meeting":   "📝 Meeting",
     "risk":      "⚠️ Risk",
+    "competitive": "📊 Competitive Analysis",
     "assistant": "🤖 Your Assistant",
 }
 
@@ -607,45 +599,29 @@ def new_chat_form(tab_key: str):
 # ──────────────────────────────────────────────────────────
 def render_sidebar():
     with st.sidebar:
-        user = st.session_state.user
-        st.markdown("### 🤖 AI PM")
-        st.markdown(f'<span class="sb-user">👤 {user["username"]}</span>', unsafe_allow_html=True)
-        st.markdown("---")
-
-        # ── Top controls ──────────────────────────────
-        tb1, tb2, tb3 = st.columns(3)
-        with tb1:
-            if st.button("⚙️", help="Settings", use_container_width=True):
-                st.session_state.show_settings = not st.session_state.show_settings
-                st.session_state.show_prompt_lib = False
-        with tb2:
-            if st.button("📚", help="Prompt Library", use_container_width=True):
-                st.session_state.show_prompt_lib = not st.session_state.show_prompt_lib
-                st.session_state.show_settings = False
-        with tb3:
-            if st.button("🚪", help="Log out", use_container_width=True):
-                for k in list(st.session_state.keys()):
-                    del st.session_state[k]
-                st.rerun()
-
-        # ── Settings panel ────────────────────────────
-        if st.session_state.show_settings:
-            st.markdown("#### ⚙️ Settings")
-            new_model  = st.text_input("Model (Ollama)",  value=st.session_state.model_name,   key="set_model")
-            new_font   = st.slider("Font size", 12, 22,    value=st.session_state.font_size,     key="set_font")
-            new_accent = st.color_picker("Accent color",   value=st.session_state.accent_color,  key="set_accent")
-            new_sbg    = st.color_picker("Sidebar color",  value=st.session_state.sidebar_color, key="set_sbg")
-            if st.button("💾 Save settings", use_container_width=True):
-                st.session_state.model_name    = new_model
-                st.session_state.font_size     = new_font
-                st.session_state.accent_color  = new_accent
-                st.session_state.sidebar_color = new_sbg
-                db.save_settings(user["id"], new_model, new_font, new_accent, new_sbg)
-                st.session_state.show_settings = False
-                st.rerun()
-            st.markdown("---")
-
-
+        st.markdown("## AI PM Assistant")
+        st.caption(f"Signed in as {st.session_state.user['username']}")
+        st.divider()
+        if st.button("🏠 Project Workspace", use_container_width=True, key="nav_workspace"):
+            st.session_state.show_data_agent = False
+            st.rerun()
+        if st.button("📊 ITSM Data Analyst", use_container_width=True, key="nav_itsm"):
+            st.session_state.show_data_agent = True
+            st.rerun()
+        st.divider()
+        with st.expander("⚙️ Settings", expanded=st.session_state.show_settings):
+            model = st.text_input("Ollama model", value=st.session_state.model_name, key="simple_model")
+            st.caption("Ollama runs in the background. No manual model command is needed.")
+            if st.button("Save model setting", key="simple_save_settings", use_container_width=True):
+                st.session_state.model_name = model.strip() or "mistral"
+                db.save_settings(st.session_state.user["id"], st.session_state.model_name,
+                                 st.session_state.font_size, st.session_state.accent_color,
+                                 st.session_state.sidebar_color)
+                st.success("Settings saved.")
+        if st.button("🚪 Logout", use_container_width=True, key="simple_logout"):
+            for k in list(st.session_state.keys()):
+                del st.session_state[k]
+            st.rerun()
 
 
 # ──────────────────────────────────────────────────────────
@@ -712,351 +688,571 @@ def render_chat_header(chat: dict, tab_key: str):
 
 
 # ──────────────────────────────────────────────────────────
+# COMPETITIVE ANALYSIS TAB
+# ──────────────────────────────────────────────────────────
+def render_data_agent():
+    from datetime import date, timedelta
+
+    st.markdown("## 📈 Report Agent")
+    if st.button("← Back to main app", key="daa_back"):
+        st.session_state.show_data_agent = False
+        st.rerun()
+
+    st.divider()
+
+    st.markdown("#### 1. Upload your ITSM dataset")
+    st.caption("Accepted formats: CSV, XLSX, XLS. Required columns: Ticket_Type, State, Created_At, Priority, Assignment_Group.")
+    uploaded = st.file_uploader(
+        "Upload file", type=["csv", "xlsx", "xls"],
+        key="daa_upload", label_visibility="collapsed"
+    )
+
+    if uploaded is None:
+        st.info("Upload a file to continue.")
+        return
+
+    file_key = uploaded.name + str(uploaded.size)
+    if st.session_state.get("_daa_file_key") != file_key:
+        try:
+            df, warns = itsm_agent.load_and_validate(uploaded)
+            st.session_state["_daa_df"] = df
+            st.session_state["_daa_warns"] = warns
+            st.session_state["_daa_file_key"] = file_key
+            st.session_state["_daa_report"] = None
+        except ValueError as exc:
+            st.error(f"❌ {exc}")
+            return
+
+    df = st.session_state["_daa_df"]
+    warns = st.session_state.get("_daa_warns", [])
+    info = itsm_agent.dataset_info(df)
+
+    for w in warns:
+        st.warning(f"⚠️ {w}")
+
+    st.success(
+        f"✅ **{uploaded.name}** loaded — "
+        f"{info['total']} records · {info['date_min']} → {info['date_max']} · "
+        + "  ".join(f"{k}: {v}" for k, v in info["by_type"].items())
+    )
+
+    st.divider()
+
+    st.markdown("#### 2. Select reporting period")
+    if info["months"]:
+        lm = info["months"][-1]
+        yr, mo = int(lm[:4]), int(lm[5:])
+        def_start = date(yr, mo, 1)
+        def_end = date(yr, mo + 1, 1) - timedelta(days=1) if mo < 12 else date(yr + 1, 1, 1) - timedelta(days=1)
+    else:
+        def_start = def_end = date.today()
+
+    period_cols = st.columns([2, 2, 2])
+    with period_cols[0]:
+        p_start = st.date_input("From", value=def_start, key="daa_start")
+    with period_cols[1]:
+        p_end = st.date_input("To", value=def_end, key="daa_end")
+    with period_cols[2]:
+        if st.button("Generate Report", type="primary", key="daa_run", use_container_width=True):
+            period_label = f"{p_start} → {p_end}"
+            with st.spinner("Calculating KPIs and building charts…"):
+                report = itsm_agent.calculate_report_data(df, p_start, p_end)
+                filtered = report["filtered"]
+                kpis = report["kpis"]
+                fig_monthly = itsm_agent.chart_monthly_open_by_type(report["chart_data"])
+                fig_priority = itsm_agent.chart_ticket_priorities_by_type(report["chart_data"])
+                fig_assignment = itsm_agent.chart_assignment_group_distribution(report["chart_data"])
+                fig_status = itsm_agent.chart_status_by_type(report["chart_data"], ticket_type="INC")
+                pptx_bytes = itsm_agent.build_pptx(
+                    itsm_agent.calculate_kpis(df, p_start, p_end),
+                    period_label,
+                    info,
+                    itsm_agent.chart_incidents_open_closed(filtered[filtered["Ticket_Type"] == "INC"].copy()),
+                    itsm_agent.chart_incidents_by_priority(filtered[filtered["Ticket_Type"] == "INC"].copy()),
+                    itsm_agent.chart_changes_open_closed(filtered[filtered["Ticket_Type"] == "CHG"].copy()),
+                )
+            st.session_state["_daa_report"] = {
+                "kpis": kpis,
+                "filtered": filtered,
+                "period_label": period_label,
+                "fig_monthly": itsm_agent.fig_to_png_bytes(fig_monthly),
+                "fig_priority": itsm_agent.fig_to_png_bytes(fig_priority),
+                "fig_assignment": itsm_agent.fig_to_png_bytes(fig_assignment),
+                "fig_status": itsm_agent.fig_to_png_bytes(fig_status),
+                "pptx": pptx_bytes,
+                "dataset_coverage": f"Dataset spans: {info['date_min']} → {info['date_max']}. Months available: {', '.join(info['months']) if info['months'] else '—'}.",
+            }
+            import matplotlib.pyplot as plt
+            plt.close("all")
+
+    if p_start > p_end:
+        st.error("'From' date must be before 'To' date.")
+        return
+
+    st.caption(
+        f"Dataset spans: {info['date_min']} → {info['date_max']}. "
+        f"Months available: {', '.join(info['months']) if info['months'] else '—'}."
+    )
+
+    rpt = st.session_state.get("_daa_report")
+    if not rpt:
+        return
+
+    kpis = rpt["kpis"]
+    period_label = rpt["period_label"]
+    st.divider()
+    st.markdown("## IT Support Ticket Report")
+    st.caption(f"Reporting period: {period_label}")
+
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric(
+            "Total Tickets",
+            int(kpis["total_tickets"]),
+            help="Total number of tickets created in the selected reporting period.",
+        )
+    with col2:
+        st.metric(
+            "Open Tickets",
+            int(kpis["open_tickets"]),
+            help="Tickets in the selected period where the current state is open or in progress.",
+        )
+    with col3:
+        st.metric(
+            "Closed Tickets",
+            int(kpis["closed_tickets"]),
+            help="Tickets in the selected period whose current state is closed or resolved.",
+        )
+    with col4:
+        st.metric(
+            "Open Ticket Rate (%)",
+            f"{kpis['open_ticket_rate']:.2f}%",
+            help="Open Tickets ÷ Total Tickets × 100. Values are rounded to two decimals.",
+        )
+
+    st.markdown("### Chart Row 1")
+    ch1, ch2 = st.columns(2)
+    with ch1:
+        st.markdown("#### A. Monthly Open Tickets by Type")
+        st.image(rpt["fig_monthly"], use_container_width=True)
+        st.caption("This chart shows tickets created in each month that are currently open; it does not imply a historical backlog snapshot unless the dataset includes historical status snapshots.")
+    with ch2:
+        st.markdown("#### B. Ticket Priorities by Type")
+        st.image(rpt["fig_priority"], use_container_width=True)
+
+    st.markdown("### Chart Row 2")
+    ch3, ch4 = st.columns(2)
+    with ch3:
+        st.markdown("#### C. Tickets by Assignment Group")
+        st.image(rpt["fig_assignment"], use_container_width=True)
+    with ch4:
+        st.markdown("#### D. Ticket Status by Type")
+        selected_type = st.selectbox("Ticket type", ["INC", "CHG", "PRB", "REQ"], index=0, key="daa_status_type")
+        status_fig = itsm_agent.chart_status_by_type({"filtered": rpt["filtered"]}, selected_type)
+        st.image(itsm_agent.fig_to_png_bytes(status_fig), use_container_width=True)
+
+    st.divider()
+    st.markdown("#### 📥 Download Report")
+    st.download_button(
+        label="⬇️ Download PowerPoint Report (.pptx)",
+        data=rpt["pptx"],
+        file_name=f"ITSM_Report_{period_label.replace(' ', '').replace('→', '-')}.pptx",
+        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    )
+
+    with st.expander("ℹ️ Data rules and limitations"):
+        st.markdown(f"""
+- **Dataset fields used:** `Ticket_Type`, `State`, `Created_At`, `Priority`, `Assignment_Group`, `Resolved_At`, `Due_At`, `SLA_Breached`, `CSAT_Score`, `Number`.
+- **Reporting period:** tickets are included when `Created_At` falls between {period_label} inclusive.
+- **KPI definitions:**
+  - `Total Tickets` = number of rows created in the selected period.
+  - `Open Tickets` = current state classified as `Open`.
+  - `Closed Tickets` = current state classified as `Closed`.
+  - `Open Ticket Rate (%)` = `Open Tickets / Total Tickets × 100`.
+- **Chart rules:**
+  - Chart A counts tickets created in each month with a current state of `Open`.
+  - Chart B stacks counts by priority for `INC`, `CHG`, `PRB`, and `REQ` after normalising values such as `P1 - Critical` to `P1`.
+  - Chart C groups by `Assignment_Group`; blank or missing values are shown as `Unassigned` and long legends are collapsed into `Other`.
+  - Chart D updates instantly for the selected ticket type and shows `Open` vs `Closed` counts for that type.
+- **Ticket mappings:** `Incident` → `INC`, `Change` → `CHG`, `Problem` → `PRB`, `Request` → `REQ`; priority labels are normalised to `P1`–`P4`.
+- **Missing values / invalid rows:** blank or unparseable dates are excluded from date filtering; duplicate ticket numbers are kept once; unknown states are not silently reclassified and are excluded from the open/closed KPI totals.
+- **Limitations:** this report reflects the status values currently present in the dataset; it is not a historical backlog reconstruction unless the source file includes historical state snapshots.
+- **Illustrative example:** if 10 tickets were created in January and 3 are still `Open`, the open rate is `30.00%` for that period.
+""")
+
+# ──────────────────────────────────────────────────────────
 # MAIN APP (post-login)
 # ──────────────────────────────────────────────────────────
+def _workflow_excel():
+    wf = _wf()
+    return build_excel(
+        wf["meeting_report"],
+        wf["tasks_review"], parse_tasks_to_df(wf["tasks_review"]),
+        wf["effort_report"], parse_effort_to_df(wf["effort_report"]),
+        wf["risk_report"],
+    )
+
+
+def _workflow_pdf():
+    wf = _wf()
+    p = _wf_progress(wf)
+    def label(has, done_text, partial_text):
+        return done_text if has == 2 else (partial_text if has == 1 else "Not completed")
+    status = [
+        ("Meeting Analysis", label(2 if p[0] else (1 if wf["meeting_report"].strip() else 0), "Confirmed", "Generated, not confirmed")),
+        ("Task & Project Planner", label(2 if p[1] else (1 if wf["tasks_review"].strip() else 0), "Approved", "Generated, not approved")),
+        ("Effort Estimation", label(2 if wf["effort_report"].strip() else 0, "Generated", "")),
+        ("Risk Analysis", label(2 if wf["risk_report"].strip() else 0, "Generated", "")),
+    ]
+    user = st.session_state.get("user") or {}
+    info = {
+        "title": "Project Report",
+        "generated": datetime.now().strftime("%d %B %Y, %H:%M"),
+        "model": st.session_state.get("model_name", ""),
+        "user": user.get("username", ""),
+        "status": status,
+    }
+    return build_pdf(
+        info, wf["meeting_report"],
+        parse_tasks_to_df(wf["tasks_review"]), wf["tasks_review"],
+        parse_effort_to_df(wf["effort_report"]), wf["effort_report"],
+        wf["risk_report"],
+    )
+
+
+# ──────────────────────────────────────────────────────────
+# PROJECT WORKFLOW STATE
+# The canonical workflow data lives in st.session_state["wf"] (a plain dict that
+# Streamlit never garbage-collects and that is saved to the database). The text
+# areas are only editable views of it, kept in sync through on_change.
+# ──────────────────────────────────────────────────────────
+_WF_DEFAULTS = {
+    "meeting_source": "", "meeting_source_name": "",
+    "meeting_report": "", "meeting_confirmed": "",
+    "tasks_generated": "", "tasks_review": "", "tasks_confirmed": "",
+    "effort_report": "", "risk_report": "", "reports_downloaded": False,
+}
+_WF_WIDGETS = {
+    "meeting_source": "wf_meeting_source", "meeting_report": "wf_meeting_report",
+    "tasks_review": "wf_tasks_review", "effort_report": "wf_effort_report",
+    "risk_report": "wf_risk_report",
+}
+
+
+def _wf() -> dict:
+    wf = st.session_state.get("wf")
+    if not isinstance(wf, dict):
+        wf = {}
+        st.session_state["wf"] = wf
+    for k, v in _WF_DEFAULTS.items():
+        wf.setdefault(k, v)
+    return wf
+
+
+def _wf_save():
+    user = st.session_state.get("user")
+    if user:
+        db.save_workflow(user["id"], _wf())
+
+
+def _wf_set(name: str, value, save: bool = True):
+    """Programmatic update (canonical value + its text area)."""
+    wf = _wf()
+    wf[name] = value
+    if name in _WF_WIDGETS:
+        st.session_state[_WF_WIDGETS[name]] = value
+    if name != "reports_downloaded":
+        wf["reports_downloaded"] = False
+    if save:
+        _wf_save()
+
+
+def _wf_edit(name: str):
+    """on_change of a text area: the user edited the result."""
+    wf = _wf()
+    wf[name] = st.session_state.get(_WF_WIDGETS[name], "")
+    wf["reports_downloaded"] = False
+    _wf_save()
+
+
+def _wf_confirm(source: str, target: str):
+    """Confirm the reviewed (possibly edited) result so the next step can use it."""
+    wf = _wf()
+    wf[source] = st.session_state.get(_WF_WIDGETS[source], wf[source])
+    wf[target] = wf[source]
+    wf["reports_downloaded"] = False
+    _wf_save()
+
+
+def _wf_mark_downloaded():
+    _wf()["reports_downloaded"] = True
+    _wf_save()
+
+
+def _wf_clear_downstream(names):
+    for n in names:
+        _wf_set(n, "", save=False)
+
+
+def _file_id(f):
+    return getattr(f, "file_id", None) or f"{getattr(f, 'name', '')}:{getattr(f, 'size', '')}"
+
+
+def _load_sample_callback(text: str):
+    wf = _wf()
+    _wf_set("meeting_source", text, save=False)
+    wf["meeting_source_name"] = "Sample meeting transcript"
+    _wf_set("meeting_report", "", save=False)
+    wf["meeting_confirmed"] = wf["tasks_confirmed"] = ""
+    _wf_clear_downstream(["tasks_generated", "tasks_review", "effort_report", "risk_report"])
+    # An uploaded file may still sit in the uploader; do not let it overwrite the sample.
+    f = st.session_state.get("wf_meeting_file")
+    st.session_state["wf_last_file_id"] = _file_id(f) if f else None
+    _wf_save()
+
+
+def _clear_project_workflow():
+    """Reset workflow state in a Streamlit callback before widgets are rebuilt."""
+    wf = _wf()
+    for k, v in _WF_DEFAULTS.items():
+        wf[k] = v
+    for key in _WF_WIDGETS.values():
+        st.session_state[key] = ""
+    f = st.session_state.get("wf_meeting_file")
+    st.session_state["wf_last_file_id"] = _file_id(f) if f else None
+    _wf_save()
+
+
+def _wf_progress(wf: dict):
+    """(step1_done, step2_done, step3_done, step4_done) from the real workflow state."""
+    s1 = bool(wf["meeting_confirmed"].strip()) and wf["meeting_confirmed"].strip() == wf["meeting_report"].strip()
+    s2 = bool(wf["tasks_confirmed"].strip()) and wf["tasks_confirmed"].strip() == wf["tasks_review"].strip()
+    s3 = bool(wf["effort_report"].strip())
+    s4 = bool(wf["reports_downloaded"])
+    return s1, s2, s3, s4
+
+
+def _render_progress(wf: dict):
+    ac = st.session_state.accent_color
+    names = ["Meeting Analysis", "Task & Project Planner", "Effort Estimation", "Reports"]
+    done = _wf_progress(wf)
+    current = next((i for i, d in enumerate(done) if not d), -1)
+    boxes = []
+    for i, name in enumerate(names):
+        if done[i]:
+            state, text = "done", "Completed"
+            badge, border, bg, col = "✓", "#2e9e5b", "#2e9e5b14", "#2e9e5b"
+        elif i == current:
+            state, text = "current", "In progress"
+            badge, border, bg, col = str(i + 1), ac, f"{ac}1a", ac
+        else:
+            state, text = "pending", "Not started"
+            badge, border, bg, col = str(i + 1), "#d9deea", "transparent", "#8892a4"
+        weight = "2px" if state == "current" else "1px"
+        boxes.append(
+            f'<div class="wf-step wf-{state}" style="flex:1;min-width:150px;display:flex;gap:10px;align-items:center;'
+            f'padding:10px 14px;border:{weight} solid {border};background:{bg};border-radius:10px">'
+            f'<div style="width:28px;height:28px;border-radius:50%;background:{col};color:#fff;'
+            f'display:flex;align-items:center;justify-content:center;font-weight:600;flex:none">{badge}</div>'
+            f'<div style="line-height:1.25"><b>{name}</b><br><small style="color:{col}">{text}</small></div></div>'
+        )
+    st.markdown(
+        '<div class="wf-progress" style="display:flex;gap:10px;flex-wrap:wrap;margin:12px 0 18px 0">'
+        + "".join(boxes) + "</div>", unsafe_allow_html=True)
+
+
+def _step_header(title: str, button_label: str | None = None, button_key: str | None = None) -> bool:
+    """Section title with an optional primary action button on the same row."""
+    left, right = st.columns([3, 1], vertical_alignment="center")
+    left.markdown(f"#### {title}")
+    if button_label:
+        return right.button(button_label, key=button_key, type="primary", use_container_width=True)
+    return False
+
+
+def render_project_workspace():
+    st.title("Project Workspace")
+    st.caption("A guided workflow to turn meeting notes into reviewed tasks, effort estimates and a risk assessment.")
+
+    wf = _wf()
+    # The saved workflow state is the single source of truth. The text areas are views of it
+    # (edits are synced back by on_change before the script reruns), so refresh them here;
+    # this also rebuilds boxes whose widget state was dropped after visiting another page
+    # or logging back in.
+    for name, key in _WF_WIDGETS.items():
+        st.session_state[key] = wf[name]
+    _render_progress(wf)
+
+    sample_path = Path(__file__).parent / "sample_data" / "sample_meeting_15min.txt"
+    sample_text = sample_path.read_text(encoding="utf-8-sig") if sample_path.exists() else "Sample transcript file not found."
+
+    # ── 01 – Meeting Analysis ────────────────────────────
+    with st.container(border=True):
+        _step_header("01 – Meeting Analysis")
+        st.write("Either try the application with the provided sample meeting, or upload your own "
+                 "transcript/notes. The confirmed analysis becomes the source for the next step.")
+        c_sample, c_or, c_upload, c_dl, _ = st.columns([1.45, 0.3, 1.45, 1.35, 1.2], vertical_alignment="center")
+        with c_sample:
+            st.button("✨ Try with sample data", key="wf_load_sample", use_container_width=True,
+                      on_click=_load_sample_callback, args=(sample_text,))
+        c_or.markdown("<div style='text-align:center;color:#8892a4'>or</div>", unsafe_allow_html=True)
+        with c_upload:
+            with st.popover("📎 Upload your file", use_container_width=True):
+                meeting_file = st.file_uploader("Meeting notes (.txt or .docx)", type=["txt", "docx"],
+                                                key="wf_meeting_file")
+        with c_dl:
+            st.download_button("⬇ Download sample", data=sample_text, file_name="sample_meeting_15min.txt",
+                               mime="text/plain", key="wf_download_sample", use_container_width=True)
+
+        if meeting_file is not None and st.session_state.get("wf_last_file_id") != _file_id(meeting_file):
+            # Only react to a newly uploaded file, so later edits in the text box are never overwritten.
+            st.session_state["wf_last_file_id"] = _file_id(meeting_file)
+            try:
+                _wf_set("meeting_source", read_uploaded_file(meeting_file), save=False)
+                wf["meeting_source_name"] = meeting_file.name
+                _wf_save()
+            except Exception as exc:
+                st.error(f"Could not read the file: {exc}")
+        if wf["meeting_source_name"]:
+            st.caption(f"Loaded: {wf['meeting_source_name']}")
+
+        st.text_area("Meeting input text — inspect or edit before analysis", key="wf_meeting_source",
+                     height=240, on_change=_wf_edit, args=("meeting_source",))
+        if st.button("Analyse meeting", key="wf_analyse_meeting", type="primary"):
+            if not wf["meeting_source"].strip():
+                st.warning("Load the sample data or upload meeting notes first.")
+            else:
+                with st.spinner("Analysing meeting notes with Ollama..."):
+                    try:
+                        report = summarize_meeting(wf["meeting_source"], model_name=st.session_state.model_name)
+                        _wf_set("meeting_report", report, save=False)
+                        wf["meeting_confirmed"] = wf["tasks_confirmed"] = ""
+                        # A new meeting invalidates downstream results.
+                        _wf_clear_downstream(["tasks_generated", "tasks_review", "effort_report", "risk_report"])
+                        _wf_save()
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Meeting analysis failed: {exc}")
+        if wf["meeting_report"]:
+            st.text_area("Meeting analysis — review and edit before confirming", key="wf_meeting_report",
+                         height=320, on_change=_wf_edit, args=("meeting_report",))
+            b_dl, b_ok, _ = st.columns([1, 1, 3])
+            b_dl.download_button("⬇ Download", data=st.session_state.get("wf_meeting_report", wf["meeting_report"]),
+                                 file_name="meeting_analysis.txt", mime="text/plain",
+                                 key="wf_download_meeting_report", use_container_width=True)
+            b_ok.button("✔ Confirm", key="wf_confirm_meeting", type="primary", use_container_width=True,
+                        on_click=_wf_confirm, args=("meeting_report", "meeting_confirmed"))
+            if wf["meeting_confirmed"].strip() and wf["meeting_confirmed"].strip() == wf["meeting_report"].strip():
+                st.success("Meeting analysis confirmed. It will be used in Step 02.")
+            elif wf["meeting_confirmed"].strip():
+                st.warning("You changed the report after confirming it. Click Confirm again to pass the changes on.")
+            else:
+                st.info("Review and edit the analysis, then click Confirm to continue to Step 02.")
+
+    # ── 02 – Task & Project Planner ──────────────────────
+    with st.container(border=True):
+        gen_tasks = _step_header("02 – Task & Project Planner", "Generate Tasks", "wf_generate_tasks")
+        st.write("Tasks are generated from the confirmed meeting analysis. Review and edit them before estimating effort.")
+        if gen_tasks:
+            if not wf["meeting_confirmed"].strip():
+                st.warning("Confirm the Meeting Analysis (Step 01) first.")
+            else:
+                with st.spinner("Extracting project tasks..."):
+                    try:
+                        tasks = extract_tasks(wf["meeting_confirmed"], st.session_state.model_name)
+                        _wf_set("tasks_generated", tasks, save=False)
+                        _wf_set("tasks_review", tasks, save=False)
+                        wf["tasks_confirmed"] = ""
+                        _wf_clear_downstream(["effort_report", "risk_report"])
+                        _wf_save()
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Task generation failed: {exc}")
+        if wf["tasks_generated"]:
+            st.text_area("Generated tasks — edit and approve", key="wf_tasks_review", height=340,
+                         on_change=_wf_edit, args=("tasks_review",))
+            b_dl, b_ok, _ = st.columns([1.3, 1.3, 2.4])
+            b_dl.download_button("⬇ Download reviewed tasks", data=st.session_state.get("wf_tasks_review", wf["tasks_review"]),
+                                 file_name="reviewed_tasks.txt", mime="text/plain", key="wf_download_tasks",
+                                 use_container_width=True)
+            b_ok.button("Approve reviewed tasks", key="wf_approve_tasks", use_container_width=True,
+                        on_click=_wf_confirm, args=("tasks_review", "tasks_confirmed"))
+            if wf["tasks_confirmed"].strip() and wf["tasks_confirmed"].strip() == wf["tasks_review"].strip():
+                st.success("Tasks approved. You can continue to Effort Estimation.")
+            elif wf["tasks_confirmed"].strip():
+                st.warning("You changed the tasks after approving them. Approve again to pass the changes on.")
+
+    # ── 03 – Effort Estimation ───────────────────────────
+    with st.container(border=True):
+        gen_effort = _step_header("03 – Effort Estimation", "Generate Estimation", "wf_estimate_effort")
+        st.write("Effort estimation and risk analysis use your approved tasks.")
+        if gen_effort:
+            if not wf["tasks_confirmed"].strip():
+                st.warning("Generate and approve the tasks (Step 02) first.")
+            else:
+                with st.spinner("Estimating effort..."):
+                    try:
+                        _wf_set("effort_report", estimate_effort(wf["tasks_confirmed"], st.session_state.model_name))
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Effort estimation failed: {exc}")
+        if wf["effort_report"]:
+            st.text_area("Effort estimate — review and edit", key="wf_effort_report", height=300,
+                         on_change=_wf_edit, args=("effort_report",))
+            st.download_button("⬇ Download effort estimate", data=st.session_state.get("wf_effort_report", wf["effort_report"]),
+                               file_name="effort_estimation.txt", mime="text/plain", key="wf_download_effort")
+
+        if st.button("Analyse project risks", key="wf_analyse_risks"):
+            if not wf["tasks_confirmed"].strip():
+                st.warning("Generate and approve the tasks (Step 02) first.")
+            else:
+                risk_input = "\n\n".join(x for x in [wf["meeting_confirmed"], wf["tasks_confirmed"]] if x.strip())
+                with st.spinner("Analysing project risks..."):
+                    try:
+                        _wf_set("risk_report", analyze_risk(risk_input, model_name=st.session_state.model_name))
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Risk analysis failed: {exc}")
+        if wf["risk_report"]:
+            st.text_area("Risk register — review and edit", key="wf_risk_report", height=300,
+                         on_change=_wf_edit, args=("risk_report",))
+            st.download_button("⬇ Download risk analysis", data=st.session_state.get("wf_risk_report", wf["risk_report"]),
+                               file_name="risk_analysis.txt", mime="text/plain", key="wf_download_risks")
+
+    # ── 04 – Reports ─────────────────────────────────────
+    with st.container(border=True):
+        _step_header("04 – Reports")
+        st.write("Download the collected workflow outputs as an Excel workbook or a PDF report.")
+        ready = any(wf[k].strip() for k in ["meeting_report", "tasks_review", "effort_report", "risk_report"])
+        if ready:
+            out1, out2 = st.columns(2)
+            with out1:
+                st.download_button("Download project report (Excel)", data=_workflow_excel(),
+                                   file_name="AI_PM_Project_Report.xlsx",
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                   on_click=_wf_mark_downloaded, key="wf_dl_xlsx")
+            with out2:
+                st.download_button("Download project report (PDF)", data=_workflow_pdf(),
+                                   file_name="AI_PM_Project_Report.pdf", mime="application/pdf",
+                                   on_click=_wf_mark_downloaded, key="wf_dl_pdf")
+        else:
+            st.caption("Complete at least one workflow step to prepare an export.")
+
+    st.button(
+        "Start a new project / clear workflow",
+        key="wf_reset",
+        on_click=_clear_project_workflow,
+    )
+
+
 def main_app():
     render_sidebar()
-    inject_css()  # re-inject after sidebar (settings might have changed)
+    inject_css()
+    if st.session_state.get("show_data_agent", False):
+        render_data_agent()
+        return
+    render_project_workspace()
 
-    st.title("🤖 AI PM Assistant")
-    st.caption(f"Logged in as **{st.session_state.user['username']}**  ·  Knowledge Hub · Meeting Assistant · Risk Analyzer · Your Assistant")
-
-    tab_knowledge, tab_meeting, tab_risk, tab_planning, tab_assistant = st.tabs([
-    "📄 Knowledge Hub",
-    "📝 Meeting Assistant",
-    "⚠️ Risk Analyzer",
-    "� Task & Effort Planner",
-    "🤖 Your Assistant",
-])
-
-    # ════════════════════════════════════════════════
-    # TAB 1 — KNOWLEDGE HUB
-    # ════════════════════════════════════════════════
-    with tab_knowledge:
-        st.markdown('<div class="sec-label">Knowledge Hub — document search</div>', unsafe_allow_html=True)
-        st.markdown(
-            '<div class="upload-hint">📂 Upload one or more <b>.txt</b> or <b>.pdf</b> documents and then ask a question. '
-            'Answers will be based only on the uploaded content.</div>',
-            unsafe_allow_html=True
-        )
-        up_files = st.file_uploader(
-            "Documents", type=["txt", "pdf"],
-            accept_multiple_files=True,
-            key="k_uploader",
-            label_visibility="collapsed"
-        )
-
-        if up_files:
-            new_names = [f.name for f in up_files]
-            if new_names != st.session_state.knowledge_uploaded_files:
-                st.session_state.knowledge_uploaded_files = new_names
-                st.session_state.knowledge_db = None
-                st.session_state.knowledge_qa_history = []
-
-        if st.session_state.knowledge_uploaded_files:
-            st.success(f"✅ Uploaded: {', '.join(st.session_state.knowledge_uploaded_files)}")
-            st.markdown("#### 🔍 Q&A with your documents")
-            
-            # Display Q&A history
-            if st.session_state.knowledge_qa_history:
-                st.markdown("**📋 Conversation History:**")
-                for i, qa in enumerate(st.session_state.knowledge_qa_history):
-                    st.markdown(f'<div style="background: {st.session_state.accent_color}15; padding: 10px; border-radius: 5px; margin: 8px 0;"><b>Q{i+1}:</b> {qa["query"]}</div>', unsafe_allow_html=True)
-                    st.markdown(f'<div style="background: #f5f5f5; padding: 10px; border-radius: 5px; margin: 4px 0 12px 0;"><b>A{i+1}:</b> {qa["answer"]}</div>', unsafe_allow_html=True)
-                st.markdown("---")
-            
-            # Ask follow-up or new question
-            col1, col2 = st.columns([4, 1])
-            with col1:
-                k_query_new = st.text_input(
-                    "Ask another question",
-                    key="k_query_input",
-                    placeholder="🔍 Ask something related to the uploaded documents...",
-                    label_visibility="collapsed"
-                )
-            with col2:
-                if st.button("Search 🔍", key="k_search", use_container_width=True):
-                    if not k_query_new.strip():
-                        st.warning("Please type a question before searching.")
-                    else:
-                        if st.session_state.knowledge_db is None:
-                            with st.spinner("Building the document knowledge base…"):
-                                docs = load_uploaded_documents(up_files)
-                                st.session_state.knowledge_db = create_vector_db(docs)
-                                if st.session_state.knowledge_db is None:
-                                    st.error("Unable to load the document content. Please try again.")
-                                    st.stop()
-                        with st.spinner("Searching the uploaded documents…"):
-                            answer = ask_rag(
-                                st.session_state.knowledge_db,
-                                k_query_new,
-                                model_name=st.session_state.model_name
-                            )
-                            if answer and answer.strip():
-                                st.session_state.knowledge_qa_history.append({
-                                    "query": k_query_new,
-                                    "answer": answer
-                                })
-                            else:
-                                st.warning("ℹ️ No information found in the document for this question. Please try a different question.")
-                            st.rerun()
-        else:
-            st.caption("⬆ Upload one or more .txt or .pdf files above to start searching document content.")
-
-        if st.button("🧹 Clean", key="k_clean", use_container_width=False):
-            st.session_state.knowledge_uploaded_files = []
-            st.session_state.knowledge_db = None
-            st.session_state.knowledge_qa_history = []
-            st.rerun()
-
-    # ════════════════════════════════════════════════
-    # TAB 2 — MEETING ASSISTANT
-    # ════════════════════════════════════════════════
-    with tab_meeting:
-        st.markdown('<div class="sec-label">Meeting Assistant — summary and follow-up</div>', unsafe_allow_html=True)
-        st.markdown(
-            '<div class="upload-hint">📋 This page prepares a meeting summary from the uploaded transcription. ' 
-            'By default it extracts Participants, Decisions made, and Action items. ' 
-            'If you need more detail from the call, ask in the box below.</div>',
-            unsafe_allow_html=True
-        )
-        meet_file = st.file_uploader(
-            "Meeting notes", type=["txt", "docx"],
-            key="meet_uploader", label_visibility="collapsed"
-        )
-
-        st.markdown("---")
-
-        file_content = None
-        if meet_file is not None:
-            file_content = read_uploaded_file(meet_file)
-            if file_content.startswith("❌"):
-                st.error(file_content)
-            else:
-                st.session_state.meeting_raw_content = file_content
-                st.session_state.meeting_loaded_name = meet_file.name
-
-        if not st.session_state.meeting_raw_content:
-            st.caption("⬆ Upload a .txt or .docx file above, then click Summary of Meeting.")
-        else:
-            st.success(f"✅ Loaded: {st.session_state.meeting_loaded_name}")
-            st.markdown(
-                "This page will extract the default information below. If you want something else from the meeting notes, ask in the follow-up box."
-            )
-
-            ma, mb = st.columns([3, 1])
-            with ma:
-                if st.button("📝 Summary of Meeting", key="m_analyze", use_container_width=True):
-                    with st.spinner("Summarizing meeting notes…"):
-                        summary = summarize_meeting(st.session_state.meeting_raw_content)
-                    st.session_state.meeting_output = summary
-                    st.rerun()
-            with mb:
-                if st.button("🧹 Clean", key="m_clean", use_container_width=True):
-                    st.session_state.meeting_output = ""
-                    st.session_state.meeting_raw_content = ""
-                    st.session_state.meeting_loaded_name = ""
-                    st.session_state.meeting_followup_answer = ""
-                    st.rerun()
-
-            if st.session_state.meeting_output:
-                st.markdown("### 📋 Meeting Summary")
-                st.text_area("", st.session_state.meeting_output, height=340,
-                             key="m_output", label_visibility="collapsed")
-
-                # ── Follow-up section appears AFTER summary is generated ───
-                st.markdown("---")
-                st.markdown("#### Ask a follow-up question about this meeting")
-                follow_input = st.text_input(
-                    "Ask for more details from the meeting notes.",
-                    key="meeting_followup_input",
-                    placeholder="🔍 Ask a follow-up question related to the uploaded meeting notes...",
-                    label_visibility="collapsed"
-                )
-                if st.button("Search 🔍", key="m_followup", use_container_width=False):
-                    if not follow_input.strip():
-                        st.warning("Please write a follow-up question.")
-                    else:
-                        with st.spinner("Checking the meeting notes…"):
-                            st.session_state.meeting_followup_answer = ask_with_context(
-                                st.session_state.meeting_raw_content,
-                                follow_input,
-                                model_name=st.session_state.model_name
-                            )
-                        st.rerun()
-                
-                if st.session_state.meeting_followup_answer:
-                    st.markdown("### 💬 Follow-up Answer")
-                    st.text_area("", st.session_state.meeting_followup_answer, height=200,
-                                 key="m_followup_answer", label_visibility="collapsed")
-
-    # ════════════════════════════════════════════════
-    # TAB 3 — RISK ANALYZER
-    # ════════════════════════════════════════════════
-    with tab_risk:
-        st.markdown('<div class="sec-label">Upload project document</div>', unsafe_allow_html=True)
-        st.markdown(
-            '<div class="upload-hint">📁 Upload a <b>.txt</b> or <b>.docx</b> project description. '
-            'The assistant will identify risks, impacts, dependencies and scenarios.</div>',
-            unsafe_allow_html=True
-        )
-        risk_file = st.file_uploader(
-            "Project document", type=["txt", "docx"],
-            key="risk_uploader", label_visibility="collapsed"
-        )
-
-        user_input = ""
-        if risk_file is not None:
-            fc = risk_read_file(risk_file)
-            if fc.startswith("❌"):
-                st.error(fc)
-            else:
-                user_input = fc
-                st.success(f"✅ Loaded: {risk_file.name}")
-
-        st.markdown("---")
-
-        if not user_input:
-            st.caption("⬆ Upload a .txt or .docx file above, then click Analyze Risks.")
-        else:
-            ra, rb = st.columns([3, 1])
-            with ra:
-                if st.button("🔍 Analyze Risks", key="r_analyze", use_container_width=True):
-                    with st.spinner("Analyzing risks…"):
-                        result = analyze_risk(user_input, model_name=st.session_state.model_name)
-                    # Store in session state for display
-                    st.session_state.risk_output = result
-                    st.rerun()
-            with rb:
-                if st.button("🧹 Clean", key="r_clean", use_container_width=True):
-                    st.session_state.risk_output = ""
-                    st.rerun()
-
-            # Display results
-            if "risk_output" in st.session_state and st.session_state.risk_output:
-                st.markdown("### 📊 Risk Analysis Report")
-                st.markdown(st.session_state.risk_output)
-
-    # ════════════════════════════════════════════════
-    # TAB 4 — AI PLANNING
-    # ════════════════════════════════════════════════
-    with tab_planning:
-        st.markdown("### 📋 AI Project Planning")
-
-        uploaded_file = st.file_uploader(
-            "Upload project description",
-            type=["txt"],
-            key="planning_file"
-        )
-
-        project_text = ""
-
-        if uploaded_file:
-            project_text = uploaded_file.read().decode("utf-8")
-            st.success("File loaded")
-
-        if project_text:
-
-            if st.button("🚀 Generate Tasks"):
-                with st.spinner("Extracting tasks..."):
-                    tasks = extract_tasks(project_text, st.session_state.model_name)
-                    st.session_state["tasks_output"] = tasks
-
-            #---
-            if "tasks_output" in st.session_state:
-                st.markdown("### 📋 Tasks")
-
-                st.markdown(st.session_state["tasks_output"])
-
-                try:
-                    df_tasks = parse_tasks_to_df(st.session_state["tasks_output"])
-                    excel_data = df_to_excel(df_tasks)
-
-                    st.download_button(
-                        label="📥 Download Tasks as Excel",
-                        data=excel_data,
-                        file_name="tasks.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                    )
-                except:
-                    st.warning("⚠️ Could not convert tasks to Excel")
-            #---
-
-                if st.button("⏱️ Estimate Effort"):
-                    with st.spinner("Estimating effort..."):
-                        effort = estimate_effort(
-                            st.session_state["tasks_output"],
-                            st.session_state.model_name
-                        )
-                        st.session_state["effort_output"] = effort
-
-            if "effort_output" in st.session_state:
-                st.markdown("### ⏱️ Effort Estimation")
-                st.text_area("", st.session_state["effort_output"], height=300)
-
-
-            if "effort_output" in st.session_state:
-                st.markdown("### ⏱️ Effort Estimation")
-
-                st.markdown(st.session_state["effort_output"])
-
-                try:
-                    df_effort = parse_effort_to_df(st.session_state["effort_output"])
-                    excel_data = df_to_excel(df_effort)
-
-                    st.download_button(
-                        label="📥 Download Effort as Excel",
-                        data=excel_data,
-                        file_name="effort.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                    )
-                except:
-                    st.warning("⚠️ Could not convert effort to Excel")
-
-
-    # ════════════════════════════════════════════════
-    # TAB 4 — YOUR ASSISTANT
-    # ════════════════════════════════════════════════
-    with tab_assistant:
-        st.markdown('<div class="sec-label">Your Assistant — powerful AI chat</div>', unsafe_allow_html=True)
-        st.markdown(
-            '<div class="upload-hint">💬 Ask me any question and I will do my best to give you a precise and helpful answer.</div>',
-            unsafe_allow_html=True
-        )
-
-        # ── Simple chat interface: Query + Send button ───
-        col_q, col_btn = st.columns([5, 1])
-        
-        with col_q:
-            assistant_query_input = st.text_input(
-                "Ask a question",
-                placeholder="Type your question here...",
-                label_visibility="collapsed"
-            )
-        
-        with col_btn:
-            st.write("")  # Spacer
-            if st.button("🔍 Send", key="assistant_search", use_container_width=True):
-                if not assistant_query_input.strip():
-                    st.warning("Please enter a question before sending.")
-                else:
-                    with st.spinner("Generating answer…"):
-                        st.session_state.assistant_answer = ask_general(
-                            assistant_query_input,
-                            model_name=st.session_state.model_name
-                        )
-                    st.rerun()
-
-        # ── Display answer ────────────────────────
-        if st.session_state.assistant_answer:
-            st.markdown("### ✅ Answer")
-            st.text_area("", st.session_state.assistant_answer, height=360,
-                         key="assistant_answer_area", label_visibility="collapsed")
-            
-            # ── Clear button ──────────────────────────
-            if st.button("🧹 Clear", key="assistant_clear", use_container_width=False):
-                st.session_state.assistant_answer = ""
-                st.rerun()
 
 if st.session_state.user is None:
     auth_screen()

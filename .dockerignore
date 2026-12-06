@@ -1,0 +1,15 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.git/
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+.streamlit/secrets.toml
+.streamlit/config.toml
+data/*
+!data/.gitkeep

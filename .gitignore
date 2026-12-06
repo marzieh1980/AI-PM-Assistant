@@ -77,3 +77,9 @@ models/
 
 # Streamlit cache
 .streamlit/
+# Local Docker Ollama data (normally mounted from the Windows user profile)
+ollama-data/
+
+temp_repo/
+aipm_data.db*
+_tmp_sidebar_dom.py

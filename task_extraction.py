@@ -1,21 +1,25 @@
-import rag_core
+"""Task extraction using the shared Ollama client."""
+from llm_client import generate
 
-def extract_tasks(text, model_name):
-    prompt = f"""
-You are a senior IT Project Manager.
 
-From the following project document, extract structured tasks.
+def extract_tasks(text: str, model_name: str = "mistral") -> str:
+    if not text or not text.strip():
+        raise ValueError("Provide meeting notes or project context before generating tasks.")
+
+    prompt = f"""You are an experienced IT project manager.
+Extract actionable project tasks ONLY from the supplied information. Do not invent
+owners, dates, dependencies, scope, or technical details. If an item is unknown,
+write \"Not specified\".
 
 For each task include:
-- Task Name
+- Name
 - Description
 - Priority (High/Medium/Low)
-- Type (Feature/Bug/Improvement)
-- Dependencies (if any)
-- Suggested Assignee (if possible, based on roles mentioned, otherwise leave blank)
+- Type (Feature/Bug/Improvement/Other)
+- Dependencies
+- Assignee (only when supported by the source)
 
-Return in this format:
-
+Use this exact format for every task:
 TASK 1:
 • Name:
 • Description:
@@ -24,17 +28,9 @@ TASK 1:
 • Dependencies:
 • Assignee:
 
-TASK 2:
-...
+Continue numbering tasks sequentially. Return readable text, not JSON or a table.
 
-Rules:
-- Use bullet points (•)
-- Make it clean and readable
-- Do NOT return JSON
-- Do NOT return tables
-
-Text:
+SOURCE INFORMATION:
 {text}
 """
-
-    return rag_core.ask_general(prompt, model_name=model_name)
+    return generate(prompt, model_name=model_name, temperature=0.2, timeout=180)

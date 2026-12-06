@@ -7,6 +7,7 @@ Tables:
     messages       (id, chat_id, role, text, created_at)
     uploaded_files (id, chat_id, filename)
     prompts        (id, user_id, tab, name, prompt_text, created_at, updated_at)
+    workflow_state (user_id, state_json, updated_at)
 """
 
 import sqlite3
@@ -20,8 +21,13 @@ _PERSISTENCE_FLAG = os.environ.get("AIPM_PERSISTENCE", "true").lower()
 PERSISTENCE = _PERSISTENCE_FLAG not in ("0", "false", "no")
 
 if PERSISTENCE:
-    DB_PATH = os.path.join(os.path.dirname(__file__), "aipm_data.db")
+    DB_PATH = os.environ.get(
+        "AIPM_DB_PATH", os.path.join(os.path.dirname(__file__), "aipm_data.db")
+    )
     _DB_URI = False
+    _db_parent = os.path.dirname(os.path.abspath(DB_PATH))
+    if _db_parent:
+        os.makedirs(_db_parent, exist_ok=True)
 else:
     # Use SQLite in-memory via URI with shared cache so multiple connections share the same in-process DB.
     DB_PATH = "file:aipm_data?mode=memory&cache=shared"
@@ -87,6 +93,12 @@ def init_db():
             prompt_text  TEXT NOT NULL,
             created_at   TEXT DEFAULT (datetime('now')),
             updated_at   TEXT DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS workflow_state (
+            user_id    INTEGER PRIMARY KEY REFERENCES users(id),
+            state_json TEXT NOT NULL,
+            updated_at TEXT DEFAULT (datetime('now'))
         );
         """)
 
@@ -277,6 +289,34 @@ def update_prompt(prompt_id: int, name: str, prompt_text: str):
 def delete_prompt(prompt_id: int):
     with _conn() as con:
         con.execute("DELETE FROM prompts WHERE id=?", (prompt_id,))
+
+
+# ─── PROJECT WORKFLOW STATE ──────────────────────────────
+def load_workflow(user_id: int) -> dict:
+    """Return the saved Project Workspace state for a user ({} when none)."""
+    import json
+    with _conn() as con:
+        row = con.execute("SELECT state_json FROM workflow_state WHERE user_id=?",
+                          (user_id,)).fetchone()
+    if not row:
+        return {}
+    try:
+        data = json.loads(row["state_json"])
+        return data if isinstance(data, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def save_workflow(user_id: int, state: dict):
+    import json
+    with _conn() as con:
+        con.execute(
+            """INSERT INTO workflow_state (user_id, state_json, updated_at)
+               VALUES (?, ?, datetime('now'))
+               ON CONFLICT(user_id) DO UPDATE SET
+                   state_json=excluded.state_json, updated_at=excluded.updated_at""",
+            (user_id, json.dumps(state, ensure_ascii=False)),
+        )
 
 
 # Initialise on import

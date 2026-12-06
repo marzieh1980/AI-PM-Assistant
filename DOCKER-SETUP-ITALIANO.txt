@@ -1,0 +1,54 @@
+AI PM ASSISTANT — AVVIO SICURO CON DOCKER (Windows)
+
+PERCHÉ QUESTA MODALITÀ
+Smart App Control blocca alcuni moduli binari Python (.pyd) installati su Windows.
+Questa configurazione esegue Python, Pandas, NumPy e Matplotlib in un container Linux,
+senza disattivare Smart App Control e senza rimuovere le funzionalità ITSM.
+
+PRIMA DI INIZIARE
+1. Installa Docker Desktop per Windows dal sito ufficiale Docker.
+2. Durante la configurazione usa il backend WSL 2, se proposto.
+3. Mantieni aggiornati i driver NVIDIA: la configurazione chiede a Docker di usare la GPU RTX quando disponibile.
+4. Riavvia Windows se l'installazione lo richiede.
+5. Apri Docker Desktop e attendi che mostri che il motore è in esecuzione.
+6. Chiudi l'app Ollama di Windows dall'icona nell'area di notifica (Quit/Esci).
+   Il container Ollama userà la cartella modelli già esistente in %USERPROFILE%\.ollama.
+   Non cancellare quella cartella.
+
+AVVIO
+1. Apri questa cartella del progetto (quella che contiene compose.yaml).
+2. Nella barra dell'indirizzo di Esplora file scrivi powershell e premi Invio.
+3. Esegui:
+   .\RUN-APP-Docker.ps1
+4. Al primo avvio Docker scarica le immagini e costruisce il container: può richiedere
+   alcuni minuti e spazio su disco.
+5. L'app si apre su http://localhost:8501.
+
+SE POWERSHELL BLOCCA LO SCRIPT
+Non cambiare la Execution Policy. Apri PowerShell nella cartella ed esegui:
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\RUN-APP-Docker.ps1
+Questo bypass vale solo per l'avvio di questo script e non modifica le impostazioni
+permanenti di PowerShell o le protezioni di Windows.
+
+MODELLI OLLAMA
+La configurazione monta la cartella %USERPROFILE%\.ollama esistente nel container.
+Se i modelli sono in quella cartella, non dovrebbero essere scaricati di nuovo.
+La configurazione richiede la GPU NVIDIA a Docker; se Docker segnala che il supporto GPU
+non è disponibile, fermati e mandami l'errore: predisporremo l'avvio CPU senza cambiare
+le protezioni di Windows. Se i modelli non vengono rilevati, fermati e non cancellarli.
+
+ARRESTO
+Esegui .\STOP-APP-Docker.ps1 oppure usa Docker Desktop per fermare i container.
+Non usare "docker compose down -v": non serve e potrebbe rimuovere volumi.
+
+DATI E ACCOUNT
+Il database dell'app viene salvato in .\data\aipm_data.db e rimane sul PC.
+Se il file non esiste, la schermata di registrazione permette di creare un nuovo account.
+Non condividere il database: contiene dati dell'account.
+
+IMPORTANTE
+- Non disattivare Smart App Control.
+- Non eliminare la vecchia .venv: questa modalità Docker non la usa.
+- Non cancellare %USERPROFILE%\.ollama.
+- Questa configurazione mantiene Pandas, NumPy, Matplotlib, Excel e PowerPoint export.
+- Il primo avvio e il funzionamento con i modelli locali devono essere verificati sul PC.

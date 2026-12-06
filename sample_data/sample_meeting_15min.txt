@@ -1,0 +1,75 @@
+Project Meeting Transcript — Customer Portal Release Readiness
+Date: 18 November 2026
+Duration: Approximately 15 minutes
+Participants:
+- Elena (Project Manager)
+- Davide (Backend Developer)
+- Chiara (Frontend Developer)
+- Luca (QA)
+- Marta (Product Owner)
+
+[00:00 — Elena, PM]
+Thanks everyone. We have fifteen minutes, so I want to focus on what is still open for the customer portal release. The target is December 9. We need to check login, the account page, testing, and the customer notification. Please call out anything that could put that date at risk.
+
+[01:10 — Davide, Backend]
+The API changes for the account page are merged. Login is also working in my environment, but the refresh-token handling still needs a change. The identity provider returns a different error in the expired-token case than we expected. I can fix it and add the unit tests by Friday, November 20. I have not tested it against the staging identity provider yet.
+
+[02:25 — Luca, QA]
+I can test the login flow once the staging build is available. I also noticed the test environment has an older configuration. We need someone to update the client ID and redirect URL; otherwise, the tests won't be representative. Who owns that?
+
+[03:00 — Davide]
+I can update the backend configuration, but I don't have access to the identity-provider console. I think IT Security or the platform team needs to change the redirect URL.
+
+[03:40 — Elena]
+Let's not assume. Marta, can you check who owns the identity-provider configuration and ask them to confirm the redirect URL? Could you get an answer by Thursday, November 19?
+
+[04:15 — Marta, Product Owner]
+Yes, I'll contact the platform team today. I'll confirm the owner and send the approved redirect URL by Thursday. If they cannot do it by then, I'll flag it to you.
+
+[05:00 — Chiara, Frontend]
+The account page is mostly done. The responsive layout is complete for desktop and tablet. On mobile, the balance card sometimes overlaps the transaction list when the user has a long account name. I need about one day to fix it, but I can only start after the API response is stable. I should be able to finish by November 24 if the API is ready on Monday.
+
+[06:05 — Elena]
+Okay, let's record that dependency. Luca, do you have enough time for regression testing?
+
+[06:20 — Luca]
+I can start regression on November 25, assuming the staging build is ready. I need two days for the main flows, then another half day for retesting fixes. I haven't checked the notification emails yet because we don't have the final copy or test recipient list.
+
+[07:10 — Marta]
+I'll prepare the notification text and get Product approval. The copy should be ready by November 23. For recipients, let's use the test customer accounts only; I will share the list in the restricted project channel, not in this transcript.
+
+[08:00 — Elena]
+Good. Please don't use real customer addresses in test. Luca, can you add notification checks to the regression plan once the copy is approved?
+
+[08:20 — Luca]
+Yes. I'll add the checks by November 24, and execute them during regression. If we don't receive the copy on the 23rd, I'll mark that part blocked and notify you.
+
+[09:00 — Davide]
+One more issue: the API response currently includes an internal status field that the UI doesn't need. I can remove it, but I'm not sure whether another client uses it. I don't want to break the mobile app.
+
+[09:40 — Elena]
+Let's verify usage before changing the contract. Davide, check with the mobile team and document whether the field is consumed. Please do that by November 20. If it's used, we'll keep it for this release and create a separate change later.
+
+[10:30 — Marta]
+The release notes are not started. I can draft them after we confirm the final scope. Do we include the new account page and login improvements only?
+
+[10:50 — Elena]
+Yes, those two are in scope. The notification is part of the release, but let's describe it as an account update email. Anything else is out of scope for December 9.
+
+[11:30 — Chiara]
+I want to confirm: if the API is stable on Monday the 23rd, I can finish the mobile fix by the 24th. If it slips, I may need to move the fix to the 25th, which could affect QA start.
+
+[12:00 — Elena]
+Then the API readiness is a release dependency. Davide, please post a staging-ready update by November 23, even if there's a remaining issue. We'll decide whether to adjust the QA start based on that.
+
+[12:45 — Luca]
+For regression, I need a stable build and the updated environment config. I can reserve November 25 and 26. The half-day retest would be November 27, but only if fixes arrive in time.
+
+[13:20 — Elena]
+Agreed. We'll keep December 9 as the target for now. If the identity-provider config or API readiness is not confirmed by November 23, I'll raise it as a schedule risk with the release stakeholders. Marta, please send the notification copy and redirect URL status. Davide and Chiara, post your updates in the project channel.
+
+[14:10 — Marta]
+I'll send the copy on the 23rd and the redirect URL confirmation by the 19th. I'll also draft release notes once Product approves the final wording.
+
+[14:45 — Elena]
+Thanks. Quick recap: Davide's token fix and mobile-team check by the 20th; Marta's redirect URL by the 19th and email copy by the 23rd; Chiara's responsive fix by the 24th, dependent on API readiness; Luca's regression plan by the 24th and tests starting the 25th. Target release remains December 9. Please flag blockers early.

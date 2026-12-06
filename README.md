@@ -1,209 +1,38 @@
-# 🤖 AI PM Assistant
+# AI PM Assistant
 
-A powerful Streamlit-based AI assistant for project managers with task extraction, effort estimation, and intelligent document analysis.
+Streamlit application for a local PM workflow, powered by Ollama.
 
----
+## Main functions
 
-## 🎯 Features
+- **Project Workspace:** meeting analysis, task generation and review, effort estimation, risk analysis, and combined Excel/PDF export.
+- **ITSM Data Analyst:** CSV/XLSX/XLS ingestion, KPI calculations, charts, and PowerPoint report export.
+- **Settings:** local Ollama model selection.
+- **Local account and persistence:** SQLite database.
 
-### 📄 **Knowledge Hub** - Document Q&A
-- Upload `.txt` or `.pdf` documents
-- Ask unlimited follow-up questions
-- Conversation history shows all Q&A pairs
-- Get "Not found" message if answer not in document
+## Recommended Windows launch: Docker Desktop
 
-### 📋 **Task & Effort Planner** - Extract & Estimate
-- Upload project description (`.txt`)
-- Automatically extract tasks with priorities
-- Estimate effort for each task
-- Download results as Excel files
-- Get actionable project breakdown
+Use Docker on Windows when Smart App Control blocks native Python extension modules. Python, Pandas, NumPy, Matplotlib, and the other libraries run inside a Linux container; Smart App Control remains enabled.
 
-### 📝 **Meeting Assistant** - Meeting Analysis
-- Upload meeting notes (`.txt` or `.docx`)
-- Auto-extract: Participants, Summary, Decisions, Action Items
-- Ask follow-up questions about the meeting
-- Get structured meeting insights
+1. Install and start Docker Desktop for Windows (WSL 2 backend).
+2. Close the Windows Ollama app from its tray icon (Quit/Exit). Do not delete its model folder.
+3. Open PowerShell in this project folder.
+4. Run `.\RUN-APP-Docker.ps1` (or `powershell -NoProfile -ExecutionPolicy Bypass -File .\RUN-APP-Docker.ps1` if PowerShell blocks the script).
+5. Open <http://localhost:8501>.
 
-### ⚠️ **Risk Analyzer** - Risk Assessment
-- Upload project document (`.txt` or `.docx`)
-- Identify risks (Low/Medium/High)
-- Assess business impact and dependencies
-- Professional structured output
+The launcher mounts the existing `%USERPROFILE%\.ollama` model folder into the Ollama container, so existing models can be reused. The Ollama container is configured to use the NVIDIA GPU when Docker Desktop/WSL 2 exposes it. The app database is stored in `data/aipm_data.db`.
 
-### 🤖 **Your Assistant** - General AI Chat
-- Ask any question without documents
-- Get instant AI answers from local model
-- Simple, stateless chat interface
+To stop the app, run `.\STOP-APP-Docker.ps1`. Do not use `docker compose down -v` and do not delete `%USERPROFILE%\.ollama` or `data`.
 
----
+See `DOCKER-SETUP-ITALIANO.txt` for detailed Windows instructions.
 
-## 🚀 Quick Start
+## Dependencies
 
-### 1. Install Dependencies
-```bash
-pip install streamlit langchain-community langchain-text-splitters faiss-cpu transformers torch pdfplumber requests python-docx
-```
+Runtime versions are pinned in `requirements.txt` for Python 3.11. The ITSM reporting features intentionally retain Pandas, NumPy, Matplotlib, OpenPyXL, xlrd, and python-pptx; they are not removed to work around the Windows policy.
 
-### 2. Setup Ollama
-- Download [Ollama](https://ollama.ai)
-- Pull a model: `ollama pull mistral` or `ollama pull llama2`
-- Start server: `ollama serve` (runs on `localhost:11434`)
+## Important configuration
 
-### 3. Run the App
-```bash
-streamlit run app.py
-```
+- `OLLAMA_URL`: Ollama generation endpoint. Defaults to `http://localhost:11434/api/generate`; Docker Compose points it to the Ollama service.
+- `AIPM_DB_PATH`: optional SQLite database path. Defaults to `aipm_data.db` in the project directory.
+- `AIPM_MODE`: `local` by default; `demo` disables local model inference.
 
-Open: `http://localhost:8501`
-
----
-
-## 🐳 Docker
-Build the container and run the app locally:
-
-```bash
-docker build -t ai-pm-assistant .
-docker run --rm -p 8501:8501 ai-pm-assistant
-```
-
-Then open: `http://localhost:8501`
-
----
-
-## ▶️ Run (commands)
-
-Install dependencies:
-```bash
-pip install -r requirements.txt
-```
-
-Start normally (creates local SQLite `aipm_data.db`):
-```bash
-streamlit run app.py
-```
-
-Start without creating a DB file (in-memory only):
-
-PowerShell:
-```powershell
-$env:AIPM_PERSISTENCE = 'false'
-streamlit run app.py
-```
-
-macOS / Linux (bash):
-```bash
-export AIPM_PERSISTENCE=false
-streamlit run app.py
-```
-
----
-
-## 📊 How to Use Each Tab
-
-| Tab | Use Case | Steps |
-|-----|----------|-------|
-| 📄 Knowledge Hub | Document Q&A | 1. Upload docs → 2. Ask questions → 3. Keep asking follow-ups |
-| 📋 Task Planner | Plan projects | 1. Upload description → 2. Generate tasks → 3. Estimate effort → 4. Download Excel |
-| 📝 Meeting Assistant | Analyze meetings | 1. Upload notes → 2. Get summary → 3. Ask follow-ups |
-| ⚠️ Risk Analyzer | Risk assessment | 1. Upload document → 2. Analyze risks → 3. Review report |
-| 🤖 Your Assistant | General questions | 1. Type question → 2. Get answer |
-
----
-
-## 💾 Project Structure
-
-```
-AI-PM-Assistant/
-├── app.py                    # Main Streamlit application
-├── rag_core.py               # Document search & embedding
-├── meeting_assistant.py      # Meeting analysis logic
-├── task_extractor.py         # Task extraction
-├── effort_estimator.py       # Effort estimation
-├── risk_analyzer.py          # Risk analysis
-├── storage.py                # Local persistence (SQLite file: aipm_data.db)
-├── sample_data/              # Example files
-└── README.md                 # This file
-```
-
----
-
-## ⚙️ Settings
-
-Access via ⚙️ button in sidebar:
-
-- **Model**: Change model name
-- **Font Size**: Adjust text (12-22px)
-- **Accent Color**: Theme color
-- **Sidebar Color**: Sidebar background
-
----
-
-## 🔧 Configuration
-
-**Model**: Works with any Ollama compatible model  
-**API**: Native Ollama API on `localhost:11434`  
-**Database**: SQLite (auto-created)  
-**Vector DB**: In-memory FAISS (session-based)
-
-**Optional (No DB file)**: To run the app without creating a local DB file, start the app with the environment variable `AIPM_PERSISTENCE=false`. This runs an in-memory SQLite DB for the process only (no file is created). Example (Windows PowerShell):
-
-```powershell
-$env:AIPM_PERSISTENCE = 'false'
-streamlit run app.py
-```
-
----
-
-## 📝 File Support
-
-| Feature | .txt | .pdf | .docx |
-|---------|------|------|-------|
-| Knowledge Hub | ✅ | ✅ | ❌ |
-| Task Planner | ✅ | ❌ | ❌ |
-| Meeting Assistant | ✅ | ❌ | ✅ |
-| Risk Analyzer | ✅ | ❌ | ✅ |
-
----
-
-## 🐛 Troubleshooting
-
-**"Cannot connect to localhost:11434"**
-- Make sure Ollama is running: `ollama serve`
-
-**"No documents uploaded"**
-- Upload files first before asking questions
-
-**"Streamlit keeps rerunning"**
-- This is normal - just wait for the operation to complete
-
----
-
-## 📄 Additional Documentation
-
-- **[QUICK_REFERENCE.md](QUICK_REFERENCE.md)** - Quick how-to guide for each feature
-- **[USAGE_EXAMPLES_v3.md](USAGE_EXAMPLES_v3.md)** - Real-world scenarios
-
----
-
-## 📦 Dependencies
-
-- **streamlit** - Web UI framework
-- **langchain** - LLM orchestration
-- **faiss-cpu** - Vector search
-- **transformers** - NLP models
-- **pdfplumber** - PDF extraction
-- **python-docx** - DOCX handling
-
----
-
-## 📅 Version
-
-**v3.0** - Streamlined & optimized for task extraction and effort estimation
-
----
-
-## 📞 Support
-
-For issues or questions, check [QUICK_REFERENCE.md](QUICK_REFERENCE.md)
-
+Do not publish the local app or expose the Ollama API to the public internet without a separate security review.

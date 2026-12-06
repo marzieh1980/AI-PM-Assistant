@@ -1,22 +1,27 @@
-import rag_core
+"""Effort estimation using the shared Ollama client."""
+from llm_client import generate
 
-def estimate_effort(tasks_text, model_name):
-    prompt = f"""
-You are a senior Project Manager.
 
-Estimate effort for the following tasks.
+def estimate_effort(tasks_text: str, model_name: str = "mistral") -> str:
+    if not tasks_text or not tasks_text.strip():
+        raise ValueError("Provide reviewed tasks before estimating effort.")
+
+    prompt = f"""You are an experienced IT project estimator.
+Estimate effort for the reviewed tasks below. Do not claim estimates are facts.
+State assumptions where information is missing. Use realistic indicative hourly
+rates, clearly label the currency as EUR, and do not invent named people.
 
 For each task include:
+- Name
 - Estimated Hours
-- Hourly Rate (assume realistic industry rates)
-- Total Cost
+- Rate (EUR/hour)
+- Total Cost (EUR)
 - Complexity (Low/Medium/High)
-- Contingency (% buffer)
-- Final Adjusted Cost
-- Suggested Role (who should do it)
+- Contingency (%)
+- Final Cost (EUR)
+- Assigned Role
 
-Return in this format:
-
+Use this exact format for every task:
 TASK:
 • Name:
 • Estimated Hours:
@@ -27,14 +32,9 @@ TASK:
 • Final Cost:
 • Assigned Role:
 
-Rules:
-- Use bullet points
-- Be realistic
-- No JSON
-- No tables
+Return readable text, not JSON or a table. Include a short assumptions note.
 
-Tasks:
+REVIEWED TASKS:
 {tasks_text}
 """
-
-    return rag_core.ask_general(prompt, model_name=model_name)
+    return generate(prompt, model_name=model_name, temperature=0.2, timeout=180)

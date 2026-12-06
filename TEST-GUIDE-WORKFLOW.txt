@@ -1,0 +1,28 @@
+AI PM ASSISTANT — TEST GUIDE
+
+1. Stop the currently running app with Ctrl+C in PowerShell.
+2. Make a backup copy of your current project folder.
+3. Extract this ZIP into a NEW folder (do not overwrite the old folder).
+4. Open PowerShell in the extracted AI-PM-Assistant folder.
+5. Activate the existing environment only if you copied it; otherwise create one:
+   py -3.11 -m venv .venv
+   .venv\Scripts\Activate.ps1
+6. Install/update dependencies:
+   python -m pip install -r requirements.txt
+7. Start the app:
+   streamlit run app.py
+
+TESTS
+A. Login with the account you registered in the previous Phase 1 folder. If this is a new extracted folder, SQLite data is not included; register a new local account.
+B. Click "Try with sample data".
+C. Click "Analyse meeting" and review the meeting report.
+D. Expand "Task and project planner", click "Generate tasks".
+E. Edit the task output if needed, then click "Approve reviewed tasks".
+F. Expand "Effort estimation and risk analysis". Test both buttons.
+G. Expand "Project output"; download both Excel and PDF.
+H. Open "ITSM Data Analyst" from the sidebar and test with one of the sample Excel/CSV files in sample_data.
+
+NOTES
+- Ollama must be running in the Windows background as it is now on your PC. Do not run `ollama run` manually.
+- Existing sample files and Python tests are retained.
+- Keep the previous folder until all tests pass.
