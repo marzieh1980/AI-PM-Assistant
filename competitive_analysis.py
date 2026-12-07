@@ -6,6 +6,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import requests
 from docx import Document as DocxDocument
+from llm_client import generate
 
 try:
     import pdfplumber
@@ -391,7 +392,7 @@ def extract_text_from_url(url: str) -> str:
         if response.status_code != 200:
             return ""
         text = re.sub(r"<script.*?</script>", " ", response.text, flags=re.S | re.I)
-        text = re.sub(r"<style.*?</style>", " ", text, flags=re.S | re.I)
+        text = re.sub(r"<style.*?</style>", " ", response.text, flags=re.S | re.I)
         text = re.sub(r"<[^>]+>", " ", text)
         text = re.sub(r"\s+", " ", text)
         return text.strip()
@@ -501,50 +502,11 @@ def _fallback_capability_extraction(product_name: str, text: str) -> List[Dict[s
 
 
 def _ollama_call(prompt: str, model_name: str) -> str:
-    """
-    Send ONE prompt to Ollama. Raises RuntimeError with a clear message on any
-    failure so the caller can surface the real problem via st.error().
-    timeout=60s, num_predict=400 so it finishes in seconds not minutes.
-    """
-    url = "http://localhost:11434/api/generate"
+    """Send one provider-neutral LLM call for competitive analysis."""
     try:
-        resp = requests.post(
-            url,
-            json={
-                "model": model_name,
-                "prompt": prompt,
-                "temperature": 0.0,   # deterministic
-                "stream": False,
-                "options": {"num_predict": 400},
-            },
-            timeout=60,
-        )
-        resp.raise_for_status()
-    except requests.exceptions.ConnectionError:
-        raise RuntimeError(
-            f"Cannot connect to Ollama at {url}. "
-            "Run 'ollama serve' and make sure the model is available."
-        )
-    except requests.exceptions.Timeout:
-        raise RuntimeError(
-            "Ollama timed out after 60 s. Try a smaller/faster model."
-        )
-    except requests.exceptions.HTTPError as exc:
-        raise RuntimeError(
-            f"Ollama HTTP {exc.response.status_code}: {exc.response.text[:200]}"
-        )
-    try:
-        payload = resp.json()
-    except Exception as exc:
-        raise RuntimeError(f"Ollama response is not valid JSON: {exc}")
-
-    text = payload.get("response", "").strip()
-    if not text:
-        raise RuntimeError(
-            f"Ollama returned an empty response for model '{model_name}'. "
-            "The model may not be loaded."
-        )
-    return text
+        return generate(prompt, model_name=model_name, temperature=0.0, timeout=60)
+    except RuntimeError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 # Status hierarchy for comparison logic (higher index = stronger support)

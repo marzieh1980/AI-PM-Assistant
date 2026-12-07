@@ -21,6 +21,7 @@ from risk_analysis import analyze_risk, read_uploaded_file as risk_read_file
 from task_extraction import extract_tasks
 from effort_estimation import estimate_effort
 from project_report import build_excel, build_pdf, build_report_draft, strip_bullet
+from runtime_config import is_demo_mode
 
 import pandas as pd
 from io import BytesIO
@@ -610,14 +611,18 @@ def render_sidebar():
             st.rerun()
         st.divider()
         with st.expander("⚙️ Settings", expanded=st.session_state.show_settings):
-            model = st.text_input("Ollama model", value=st.session_state.model_name, key="simple_model")
-            st.caption("Ollama runs in the background. No manual model command is needed.")
-            if st.button("Save model setting", key="simple_save_settings", use_container_width=True):
-                st.session_state.model_name = model.strip() or "mistral"
-                db.save_settings(st.session_state.user["id"], st.session_state.model_name,
-                                 st.session_state.font_size, st.session_state.accent_color,
-                                 st.session_state.sidebar_color)
-                st.success("Settings saved.")
+            if is_demo_mode():
+                st.caption("Cloud Demo provider: Groq · Model: openai/gpt-oss-20b")
+                st.caption("No local Ollama connection or API key is configured in this interface.")
+            else:
+                model = st.text_input("Ollama model", value=st.session_state.model_name, key="simple_model")
+                st.caption("Ollama runs in the background. No manual model command is needed.")
+                if st.button("Save model setting", key="simple_save_settings", use_container_width=True):
+                    st.session_state.model_name = model.strip() or "mistral"
+                    db.save_settings(st.session_state.user["id"], st.session_state.model_name,
+                                     st.session_state.font_size, st.session_state.accent_color,
+                                     st.session_state.sidebar_color)
+                    st.success("Settings saved.")
         if st.button("🚪 Logout", use_container_width=True, key="simple_logout"):
             for k in list(st.session_state.keys()):
                 del st.session_state[k]
@@ -880,6 +885,7 @@ def render_data_agent():
 - **Illustrative example:** if 10 tickets were created in January and 3 are still `Open`, the open rate is `30.00%` for that period.
 """)
 
+
 # ──────────────────────────────────────────────────────────
 # MAIN APP (post-login)
 # ──────────────────────────────────────────────────────────
@@ -1100,7 +1106,12 @@ def render_project_workspace():
             # Only react to a newly uploaded file, so later edits in the text box are never overwritten.
             st.session_state["wf_last_file_id"] = _file_id(meeting_file)
             try:
-                _wf_set("meeting_source", read_uploaded_file(meeting_file), save=False)
+                if is_demo_mode() and getattr(meeting_file, "size", 0) > 5 * 1024 * 1024:
+                    raise ValueError("The demo accepts meeting documents up to 5 MB.")
+                meeting_text = read_uploaded_file(meeting_file)
+                if is_demo_mode() and len(meeting_text) > 40000:
+                    raise ValueError("The demo accepts up to 40,000 characters per meeting document.")
+                _wf_set("meeting_source", meeting_text, save=False)
                 wf["meeting_source_name"] = meeting_file.name
                 _wf_save()
             except Exception as exc:
@@ -1113,13 +1124,15 @@ def render_project_workspace():
         if st.button("Analyse meeting", key="wf_analyse_meeting", type="primary"):
             if not wf["meeting_source"].strip():
                 st.warning("Load the sample data or upload meeting notes first.")
-            else:
-                with st.spinner("Analysing meeting notes with Ollama..."):
+            elif is_demo_mode() and len(wf["meeting_source"]) > 40000:
+                st.error("The demo accepts up to 40,000 characters per meeting document.")
+            elif _demo_ai_guard():
+                with st.spinner("Analysing meeting notes..."):
                     try:
                         report = summarize_meeting(wf["meeting_source"], model_name=st.session_state.model_name)
+                        _demo_ai_record_call()
                         _wf_set("meeting_report", report, save=False)
                         wf["meeting_confirmed"] = wf["tasks_confirmed"] = ""
-                        # A new meeting invalidates downstream results.
                         _wf_clear_downstream(["tasks_generated", "tasks_review", "effort_report", "risk_report"])
                         _wf_save()
                         st.rerun()
@@ -1148,10 +1161,11 @@ def render_project_workspace():
         if gen_tasks:
             if not wf["meeting_confirmed"].strip():
                 st.warning("Confirm the Meeting Analysis (Step 01) first.")
-            else:
+            elif _demo_ai_guard():
                 with st.spinner("Extracting project tasks..."):
                     try:
                         tasks = extract_tasks(wf["meeting_confirmed"], st.session_state.model_name)
+                        _demo_ai_record_call()
                         _wf_set("tasks_generated", tasks, save=False)
                         _wf_set("tasks_review", tasks, save=False)
                         wf["tasks_confirmed"] = ""
@@ -1181,10 +1195,11 @@ def render_project_workspace():
         if gen_effort:
             if not wf["tasks_confirmed"].strip():
                 st.warning("Generate and approve the tasks (Step 02) first.")
-            else:
+            elif _demo_ai_guard():
                 with st.spinner("Estimating effort..."):
                     try:
                         _wf_set("effort_report", estimate_effort(wf["tasks_confirmed"], st.session_state.model_name))
+                        _demo_ai_record_call()
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Effort estimation failed: {exc}")
@@ -1197,11 +1212,12 @@ def render_project_workspace():
         if st.button("Analyse project risks", key="wf_analyse_risks"):
             if not wf["tasks_confirmed"].strip():
                 st.warning("Generate and approve the tasks (Step 02) first.")
-            else:
+            elif _demo_ai_guard():
                 risk_input = "\n\n".join(x for x in [wf["meeting_confirmed"], wf["tasks_confirmed"]] if x.strip())
                 with st.spinner("Analysing project risks..."):
                     try:
                         _wf_set("risk_report", analyze_risk(risk_input, model_name=st.session_state.model_name))
+                        _demo_ai_record_call()
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Risk analysis failed: {exc}")
@@ -1279,3 +1295,24 @@ if st.session_state.user is None:
     auth_screen()
 else:
     main_app()
+
+def _demo_ai_guard() -> bool:
+    """Limit demo AI generations reasonably per user session."""
+    if not is_demo_mode():
+        return True
+
+    now = datetime.now().timestamp()
+    window = st.session_state.setdefault("demo_ai_calls", [])
+    window = [timestamp for timestamp in window if now - timestamp < 15 * 60]
+    st.session_state["demo_ai_calls"] = window
+    if len(window) >= 12:
+        st.warning("Demo limit reached: please wait 15 minutes before generating another AI result. The Groq Free plan is not being upgraded or charged.")
+        return False
+    return True
+
+
+def _demo_ai_record_call():
+    if is_demo_mode():
+        window = st.session_state.setdefault("demo_ai_calls", [])
+        window.append(datetime.now().timestamp())
+        st.session_state["demo_ai_calls"] = window

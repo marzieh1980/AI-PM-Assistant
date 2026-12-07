@@ -46,5 +46,5 @@ Use concise professional language and clear headings."""
     try:
         return generate(full_prompt, model_name=model_name, temperature=0.3, timeout=180)
     except Exception as exc:
-        return f"Unable to generate risk analysis: {exc}"
+        raise RuntimeError(str(exc)) from exc
 

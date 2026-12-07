@@ -1,28 +1,26 @@
-# Runtime modes (Phase 1)
+# Runtime modes
 
 ## Local development (default)
-No environment variable is required. The app uses Ollama at `http://localhost:11434`.
-Start Ollama and run the app as usual:
-```bash
-streamlit run app.py
-```
 
-## Cloud demo mode (foundation only)
-Set `AIPM_MODE=demo` before starting Streamlit. In this mode, local Ollama calls are blocked
-intentionally so a cloud deployment never tries to call the developer's `localhost`.
-The full sample-data demo workflow has **not yet been implemented** in this phase.
+No provider API key is required locally. Set `AIPM_MODE=local` or leave it unset. The app uses Ollama at `http://localhost:11434/api/generate` or the configured `OLLAMA_URL`.
 
-Windows PowerShell:
 ```powershell
-$env:AIPM_MODE="demo"
+$env:AIPM_MODE="local"
 streamlit run app.py
 ```
 
-Windows Command Prompt:
-```cmd
-set AIPM_MODE=demo
-streamlit run app.py
+## Streamlit Community Cloud demo
+
+Set `AIPM_MODE=demo` in Streamlit Community Cloud application environment settings or secrets. Demo mode exclusively uses Groq with `openai/gpt-oss-20b`; it does not call localhost Ollama.
+
+In Streamlit Community Cloud, open **App settings → Secrets** and add:
+
+```toml
+AIPM_MODE = "demo"
+GROQ_API_KEY = "your-real-groq-key"
+AIPM_PERSISTENCE = "false"
 ```
 
-Do not deploy this phase as a finished public demo yet. Authentication, database persistence,
-sample workflow behavior, data handling, and UI navigation still need further work.
+Never commit the real key. The key should be created and maintained in the Groq account; AI-PM-Assistant will never activate a paid plan or billing change.
+
+Groq Free limits and provider outages are surfaced in the app. HTTP 429 responses explain that the demo limit has been reached and ask the user to wait. The app also applies an in-session limit of 12 AI generations per 15 minutes and document limits for the public meeting workflow.

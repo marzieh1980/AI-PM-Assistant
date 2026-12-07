@@ -33,6 +33,8 @@ Runtime versions are pinned in `requirements.txt` for Python 3.11. The ITSM repo
 
 - `OLLAMA_URL`: Ollama generation endpoint. Defaults to `http://localhost:11434/api/generate`; Docker Compose points it to the Ollama service.
 - `AIPM_DB_PATH`: optional SQLite database path. Defaults to `aipm_data.db` in the project directory.
-- `AIPM_MODE`: `local` by default; `demo` disables local model inference.
+- `AIPM_MODE`: `local` by default; `demo` uses Groq exclusively and never calls local Ollama.
+- `GROQ_API_KEY`: required only in `demo` mode. Configure it in Streamlit Secrets or the deployment environment; never commit it.
+- Demo Groq model: `openai/gpt-oss-20b`. No paid plan or billing activation is performed.
 
 Do not publish the local app or expose the Ollama API to the public internet without a separate security review.
