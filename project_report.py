@@ -35,12 +35,10 @@ def strip_bullet(line: str) -> str:
     return line.replace("**", "").replace("__", "").strip()
 
 
-def split_sections(text: str, known_headings: list[str] | None = None) -> list[tuple[str, list[str]]]:
-    """Split free-form model text into [(heading, [items])].
+def split_sections_raw(text: str, known_headings: list[str] | None = None) -> list[tuple[str, list[str]]]:
+    """Like split_sections, but items keep their raw text (indentation, list markers).
 
-    A heading is a known heading, a markdown '#' line, a whole-line bold line,
-    or a short line without list marker that ends with ':'. Everything else is
-    an item. Text before the first heading is kept under 'General'.
+    The indentation is what tells a risk's detail line apart from a new risk.
     """
     known = [h.lower() for h in (known_headings or [])]
     sections: list[tuple[str, list[str]]] = []
@@ -57,6 +55,7 @@ def split_sections(text: str, known_headings: list[str] | None = None) -> list[t
         if not plain:
             continue
         is_marked = bool(_BULLET_PREFIX.match(raw))
+        indent = len(raw) - len(raw.lstrip())
         lowered = plain.lower().rstrip(":").strip()
         head = None
         rest = ""
@@ -65,7 +64,7 @@ def split_sections(text: str, known_headings: list[str] | None = None) -> list[t
                 head = plain[: len(k)].strip()
                 rest = plain[len(k):].lstrip(" :").strip()
                 break
-        if head is None and not is_marked:
+        if head is None and not is_marked and indent < 2:
             stripped = raw.strip()
             if re.match(r"^#{1,6}\s", stripped) or re.fullmatch(r"\*\*[^*]+\*\*:?", stripped):
                 head = plain.rstrip(":").strip()
@@ -77,9 +76,23 @@ def split_sections(text: str, known_headings: list[str] | None = None) -> list[t
             if rest:
                 current_items.append(rest)
         else:
-            current_items.append(plain)
+            current_items.append(raw)
     flush()
     return sections
+
+
+def split_sections(text: str, known_headings: list[str] | None = None) -> list[tuple[str, list[str]]]:
+    """Split free-form model text into [(heading, [items])].
+
+    A heading is a known heading, a markdown '#' line, a whole-line bold line,
+    or a short line without list marker that ends with ':'. Everything else is
+    an item. Text before the first heading is kept under 'General'.
+    """
+    out = []
+    for head, items in split_sections_raw(text, known_headings):
+        plain = [strip_bullet(i) for i in items]
+        out.append((head, [x for x in plain if x]))
+    return out
 
 
 def split_action_item(item: str) -> tuple[str, str]:
@@ -90,11 +103,16 @@ def split_action_item(item: str) -> tuple[str, str]:
     return item.strip(), ""
 
 
+_NOTE_LABEL = re.compile(r"^(?:assumptions?(?:\s+and\s+notes?)?|notes?)\s*:\s*", re.I)
+
+
 def non_field_lines(text: str, labels: list[str]) -> list[str]:
     """Lines of `text` that are not 'Label: value' task fields or 'TASK n:' markers.
 
-    Used to keep things like the effort assumptions note, which the
-    table parser would otherwise drop.
+    Used to keep things like the effort assumptions note, which the table parser
+    would otherwise drop. A leading 'Assumptions:' / 'Notes:' label is removed
+    (the report already has its own "Assumptions and notes" heading), and lines
+    that were only such a label are dropped.
     """
     out = []
     for raw in (text or "").splitlines():
@@ -105,7 +123,9 @@ def non_field_lines(text: str, labels: list[str]) -> list[str]:
             continue
         if any(plain.lower().startswith(lbl.lower() + ":") for lbl in labels):
             continue
-        out.append(plain)
+        plain = _NOTE_LABEL.sub("", plain).strip()
+        if plain:
+            out.append(plain)
     return out
 
 
@@ -217,7 +237,177 @@ def build_excel(meeting: str, tasks_text: str, tasks_df: pd.DataFrame,
 
 
 # ──────────────────────────────────────────────────────────
-# PDF
+# REPORT DRAFT (editable text -> PDF)
+#
+# The PDF is built from a small Markdown-like draft, so what the person reviews
+# and edits in the app is exactly what ends up in the PDF:
+#   # Title            ## Section            ### Subsection
+#   - bullet           **bold**              | table | rows |
+#   Prepared by: Name
+# ──────────────────────────────────────────────────────────
+_LEVELS = ("low", "medium", "high")
+
+
+def _md_cell(value) -> str:
+    text = re.sub(r"\s+", " ", str(value if value is not None else "")).replace("|", "/").strip()
+    return text or "-"
+
+
+def _md_table(headers: list[str], rows: list[list]) -> list[str]:
+    lines = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
+    for r in rows:
+        lines.append("| " + " | ".join(_md_cell(c) for c in r) + " |")
+    return lines
+
+
+def _md_bullet(item: str) -> str:
+    m = re.match(r"^([^:]{2,60}):\s+(.+)$", item)
+    return f"- **{m.group(1)}:** {m.group(2)}" if m else f"- {item}"
+
+
+def _extract_level(text: str) -> tuple[str, str]:
+    """Find a Low/Medium/High level in one risk line -> (level, text without it)."""
+    patterns = [  # (regex, what replaces the match)
+        (r"[\(\[]\s*(?:(?:risk\s*)?(?:level|severity|rating)\s*[:=\-]\s*)?(low|medium|high)\b[^)\]]*[\)\]]", " "),
+        (r"\b(?:risk\s*)?(?:level|severity|rating)\s*[:=\-–]\s*(low|medium|high)\b", " "),
+        (r"^\s*(low|medium|high)\b(?:\s*risk)?\s*[:\-–—]\s*", ""),
+        (r"\s[–—-]\s+(low|medium|high)\b(?:\s+risk)?\s*(?::|[–—-])?\s*", ": "),
+    ]
+    for pat, joiner in patterns:
+        m = re.search(pat, text, re.I)
+        if m:
+            rest = f"{text[:m.start()]}{joiner}{text[m.end():]}"
+            rest = re.sub(r"\s+([:,.;])", r"\1", rest)
+            return m.group(1).capitalize(), re.sub(r"\s{2,}", " ", rest).strip(" :-–—")
+    return "", text.strip()
+
+
+def _join_details(current: str, extra: str) -> str:
+    if not current:
+        return extra
+    return f"{current} {extra}" if current.rstrip()[-1:] in ".!?" else f"{current}; {extra}"
+
+
+def _split_name_details(text: str) -> tuple[str, str]:
+    m = re.match(r"^(.{3,90}?)\s*(?::\s+|\s[–—-]\s+)(.+)$", text)
+    name, details = (m.group(1).strip(), m.group(2).strip()) if m else (text.strip(), "")
+    if details and re.fullmatch(r"(?:risk\s*)?#?\d+", name, re.I):
+        name, details = details, ""  # "Risk 1: the real title" -> the title is the name
+        name, details = _split_name_details(name) if ": " in name else (name, "")
+    return name.strip(" :"), details
+
+
+def parse_key_risks(raw_items: list[str]) -> list[tuple[str, str, str]]:
+    """Free-form 'Key risks' lines -> [(risk, level, details)].
+
+    Understands pipe tables, 'Risk (High): details' lines and indented detail
+    lines that belong to the risk above them.
+    """
+    rows: list[list[str]] = []
+    for raw in raw_items:
+        stripped = raw.strip()
+        if stripped.startswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if all(re.fullmatch(r":?-+:?", c) or not c for c in cells):
+                continue  # separator row
+            level = next((c.capitalize() for c in cells if c.lower() in _LEVELS), "")
+            others = [strip_bullet(c) for c in cells if c and c.lower() not in _LEVELS]
+            if not others:
+                continue
+            if not rows and re.search(r"\brisk|description|level|impact", " ".join(others).lower()) \
+                    and len(others) >= 2 and not level:
+                continue  # header row of the model's own table
+            details = ""
+            for part in others[1:]:
+                details = _join_details(details, part)
+            rows.append([others[0], level, details])
+            continue
+        text = strip_bullet(raw)
+        if not text:
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if indent >= 2 and rows:
+            rows[-1][2] = _join_details(rows[-1][2], text)
+            continue
+        level, rest = _extract_level(text)
+        name, details = _split_name_details(rest)
+        rows.append([name, level, details])
+    return [(r[0], r[1], r[2]) for r in rows if r[0]]
+
+
+def build_report_draft(prepared_by: str, meeting: str, tasks_df: pd.DataFrame, tasks_text: str,
+                       effort_df: pd.DataFrame, effort_text: str, risks: str) -> str:
+    """Complete, editable report text built from the workflow outputs."""
+    lines = ["# Project Report"]
+    if (prepared_by or "").strip():
+        lines += ["", f"Prepared by: {prepared_by.strip()}"]
+    n = 0
+
+    # 1. Meeting summary (the action items live in the Action Planning table)
+    meeting_sections = [(h, it) for h, it in split_sections(meeting, MEETING_HEADINGS)
+                        if "action" not in h.lower()]
+    if meeting_sections:
+        n += 1
+        lines += ["", f"## {n}. Meeting Summary"]
+        for head, items in meeting_sections:
+            lines += ["", f"### {head}"] + [_md_bullet(i) for i in (items or ["Not specified"])]
+
+    # 2. Action planning
+    if (tasks_text or "").strip():
+        n += 1
+        lines += ["", f"## {n}. Action Planning", ""]
+        if tasks_df is not None and not tasks_df.empty:
+            df = tasks_df.fillna("")
+            for col in TASK_LABELS:
+                if col not in df.columns:
+                    df[col] = ""
+            rows = [[i, r["Name"], r["Description"], r["Priority"], r["Type"], r["Dependencies"], r["Assignee"]]
+                    for i, (_, r) in enumerate(df.iterrows(), start=1)]
+            lines += _md_table(["#", "Task", "Description", "Priority", "Type", "Dependencies", "Assignee"], rows)
+        else:
+            lines += [_md_bullet(strip_bullet(l)) for l in tasks_text.splitlines() if strip_bullet(l)]
+
+    # 3. Effort estimation
+    if (effort_text or "").strip():
+        n += 1
+        lines += ["", f"## {n}. Effort Estimation", ""]
+        if effort_df is not None and not effort_df.empty:
+            df = effort_df.fillna("")
+            cols = ["Name", "Hours", "Rate", "Total Cost", "Complexity", "Contingency", "Final Cost", "Assigned Role"]
+            for col in cols:
+                if col not in df.columns:
+                    df[col] = ""
+            heads = ["Task", "Hours", "Rate", "Total cost", "Complexity", "Contingency", "Final cost", "Role"]
+            lines += _md_table(heads, [[r[c] for c in cols] for _, r in df.iterrows()])
+            notes = non_field_lines(effort_text, EFFORT_LABELS)
+            if notes:
+                lines += ["", "### Assumptions and notes"] + [_md_bullet(x) for x in notes]
+        else:
+            lines += [_md_bullet(strip_bullet(l)) for l in effort_text.splitlines() if strip_bullet(l)]
+
+    # 4. Risk analysis
+    if (risks or "").strip():
+        n += 1
+        lines += ["", f"## {n}. Risk Analysis"]
+        for head, raw_items in split_sections_raw(risks):
+            clean = [strip_bullet(i) for i in raw_items if strip_bullet(i)]
+            head = re.sub(r"\s*\(\s*low\s*/\s*medium\s*/\s*high\s*\)", "", head, flags=re.I).strip()
+            lines += ["", f"### {head}", ""]
+            parsed = parse_key_risks(raw_items) if re.search(r"key\s+risk", head, re.I) else []
+            has_levels = any(lv for _, lv, _ in parsed)
+            has_details = any(d for _, _, d in parsed)
+            if parsed and (has_levels or has_details):
+                if has_levels:
+                    lines += _md_table(["Risk", "Level", "Details"], [[a, b, c] for a, b, c in parsed])
+                else:
+                    lines += _md_table(["Risk", "Details"], [[a, c] for a, _, c in parsed])
+            else:
+                lines += [_md_bullet(i) for i in (clean or ["Not specified"])]
+    return "\n".join(lines).strip() + "\n"
+
+
+# ──────────────────────────────────────────────────────────
+# PDF (rendered from the draft)
 # ──────────────────────────────────────────────────────────
 _PDF_REPLACEMENTS = {
     "\u2011": "-", "\u2010": "-", "\u2012": "-", "\u2212": "-", "\u2192": "->", "\u2190": "<-",
@@ -234,187 +424,201 @@ def _pdf_safe(text: str) -> str:
     return text.encode("cp1252", errors="replace").decode("cp1252")
 
 
-def _p(text: str) -> str:
-    return escape(_pdf_safe(text))
+def _inline(text: str) -> str:
+    """Escape for reportlab and turn **bold** into <b>."""
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escape(_pdf_safe(text)))
 
 
-def build_pdf(info: dict, meeting: str, tasks_df: pd.DataFrame, tasks_text: str,
-              effort_df: pd.DataFrame, effort_text: str, risks: str) -> bytes:
-    """Professional project report.
+def parse_draft(draft: str) -> list[tuple]:
+    """Draft text -> blocks: title / meta / subtitle / h1 / h2 / bullet / para / table."""
+    blocks: list[tuple] = []
+    lines = (draft or "").splitlines()
+    i = 0
+    seen_title = False
+    seen_heading = False
+    while i < len(lines):
+        s = lines[i].strip()
+        if not s:
+            i += 1
+            continue
+        if s.startswith("|"):
+            rows = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if not all(re.fullmatch(r":?-+:?", c) or not c for c in cells) or not any(cells):
+                    rows.append(cells)
+                i += 1
+            if rows:
+                width = max(len(r) for r in rows)
+                blocks.append(("table", [r + [""] * (width - len(r)) for r in rows]))
+            continue
+        m = re.match(r"^(#{1,6})\s+(.*)$", s)
+        if m:
+            level, text = len(m.group(1)), m.group(2).strip()
+            if level == 1 and not seen_title:
+                blocks.append(("title", text))
+                seen_title = True
+            else:
+                seen_heading = True
+                blocks.append(("h1" if level <= 2 else "h2", text))
+        elif re.match(r"^[-*•]\s+", s):
+            blocks.append(("bullet", re.sub(r"^[-*•]\s+", "", s)))
+        else:
+            mp = re.match(r"^prepared by\s*:\s*(.*)$", s, re.I)
+            if mp:
+                if mp.group(1).strip():
+                    blocks.append(("meta", "Prepared by", mp.group(1).strip()))
+            else:
+                blocks.append(("para" if seen_heading or not seen_title else "subtitle", s))
+        i += 1
+    return blocks
 
-    info = {"title", "generated", "model", "user", "status": [(step, status), ...]}
-    """
+
+def build_pdf(draft: str) -> bytes:
+    """Professional project report rendered from the (reviewed) draft text."""
     from reportlab.lib import colors
-    from reportlab.lib.enums import TA_LEFT
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
+    from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.pdfgen import canvas as rl_canvas
-    from reportlab.platypus import (HRFlowable, KeepTogether, Paragraph, SimpleDocTemplate,
-                                    Spacer, Table, TableStyle)
+    from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     ACCENT = colors.HexColor("#1F4E79")
     INK = colors.HexColor("#1F2937")
     MUTED = colors.HexColor("#6B7280")
     RULE = colors.HexColor("#D1D5DB")
     BAND = colors.HexColor("#F3F4F6")
-    PAGE_W = A4[0] - 40 * mm  # usable width (20 mm side margins)
+    LEVEL_COLOR = {"high": "#B42318", "medium": "#B54708", "low": "#067647"}
+    PAGE_W = A4[0] - 40 * mm
 
     S = {
         "title": ParagraphStyle("title", fontName="Helvetica-Bold", fontSize=26, leading=30,
-                                textColor=ACCENT, spaceAfter=4, alignment=TA_LEFT),
+                                textColor=ACCENT, spaceAfter=6),
         "subtitle": ParagraphStyle("subtitle", fontName="Helvetica", fontSize=11, leading=15,
-                                   textColor=MUTED, spaceAfter=10),
+                                   textColor=MUTED, spaceAfter=6),
+        "meta": ParagraphStyle("meta", fontName="Helvetica", fontSize=10, leading=14,
+                               textColor=INK, spaceAfter=8),
         "h1": ParagraphStyle("h1", fontName="Helvetica-Bold", fontSize=15, leading=19,
                              textColor=ACCENT, spaceBefore=16, spaceAfter=3, keepWithNext=1),
         "h2": ParagraphStyle("h2", fontName="Helvetica-Bold", fontSize=11, leading=14,
-                             textColor=INK, spaceBefore=9, spaceAfter=3, keepWithNext=1),
+                             textColor=INK, spaceBefore=10, spaceAfter=4, keepWithNext=1),
         "body": ParagraphStyle("body", fontName="Helvetica", fontSize=9.5, leading=14,
                                textColor=INK, spaceAfter=3),
         "bullet": ParagraphStyle("bullet", fontName="Helvetica", fontSize=9.5, leading=14,
                                  textColor=INK, leftIndent=12, bulletIndent=2, spaceAfter=2),
-        "cell": ParagraphStyle("cell", fontName="Helvetica", fontSize=8.5, leading=11.5,
-                               textColor=INK),
-        "cellhead": ParagraphStyle("cellhead", fontName="Helvetica-Bold", fontSize=8,
-                                   leading=11, textColor=colors.white),
-        "label": ParagraphStyle("label", fontName="Helvetica-Bold", fontSize=8, leading=13,
-                                textColor=MUTED),
-        "value": ParagraphStyle("value", fontName="Helvetica", fontSize=9.5, leading=13,
-                                textColor=INK),
-        "note": ParagraphStyle("note", fontName="Helvetica-Oblique", fontSize=9, leading=13,
-                               textColor=MUTED),
+        "cell": ParagraphStyle("cell", fontName="Helvetica", fontSize=8.5, leading=11.5, textColor=INK),
+        "cellhead": ParagraphStyle("cellhead", fontName="Helvetica-Bold", fontSize=8, leading=11,
+                                   textColor=colors.white),
     }
 
-    def para(text, style="body"):
-        return Paragraph(_p(text), S[style])
+    def column_widths(rows):
+        """Fit columns to their content: never split a word, give long text the spare room."""
+        pad = 10 + 4  # cell padding + safety
+        ncols = len(rows[0])
+        mins, ideals = [], []
+        for c in range(ncols):
+            words, full = [], []
+            for r_i, r in enumerate(rows):
+                text = _pdf_safe(re.sub(r"\*\*", "", r[c]))
+                font = "Helvetica-Bold" if r_i == 0 else "Helvetica"
+                size = 8 if r_i == 0 else 8.5
+                words += [stringWidth(w, font, size) for w in text.split()] or [0]
+                full.append(stringWidth(text, font, size))
+            mins.append(max(words) + pad)
+            ideals.append(max(full) + pad)
+        total_min = sum(mins)
+        if total_min >= PAGE_W:
+            return [PAGE_W * m / total_min for m in mins]
+        widths = list(mins)
+        extra = PAGE_W - total_min
+        # 1) short values (numbers, costs, names of a few words) get the room to stay on one line
+        short = [c for c in range(ncols) if ideals[c] <= 78]
+        need = sum(ideals[c] - mins[c] for c in short)
+        if need > 0:
+            take = min(need, extra)
+            for c in short:
+                widths[c] += (ideals[c] - mins[c]) * take / need
+            extra -= take
+        # 2) long text columns share what is left, in proportion to how much text they hold
+        longer = [c for c in range(ncols) if c not in short]
+        wants = {c: max(ideals[c] - mins[c], 0) for c in longer}
+        want_sum = sum(wants.values())
+        if extra > 0 and want_sum > 0:
+            give = min(extra, want_sum)
+            for c in longer:
+                widths[c] += wants[c] * give / want_sum
+            extra -= give
+        if extra > 0:  # everything already fits: spread the remainder evenly
+            widths = [w + extra / ncols for w in widths]
+        return widths
 
-    def bullet(text):
-        """Bullet item; a short 'Label: value' lead-in is emphasised."""
-        m = re.match(r"^([^:]{2,60}):\s+(.+)$", text)
-        body = f"<b>{_p(m.group(1))}:</b> {_p(m.group(2))}" if m else _p(text)
-        return Paragraph(body, S["bullet"], bulletText="\u2022")
-
-    def heading(number, title):
-        rule = HRFlowable(width="100%", thickness=0.8, color=ACCENT, spaceBefore=0, spaceAfter=6)
-        rule.keepWithNext = 1  # keep the heading + rule together with the content that follows
-        return [Paragraph(f"{number}. {_p(title)}", S["h1"]), rule]
-
-    def grid(data, widths, header=True):
-        t = Table(data, colWidths=widths, repeatRows=1 if header else 0)
+    def table(rows):
+        widths = column_widths(rows)
+        data = []
+        for r_i, r in enumerate(rows):
+            line = []
+            for c_i, cell in enumerate(r):
+                if r_i == 0:
+                    line.append(Paragraph(_inline(cell), S["cellhead"]))
+                elif rows[0][c_i].strip().lower() == "level" and cell.strip().lower() in LEVEL_COLOR:
+                    colr = LEVEL_COLOR[cell.strip().lower()]
+                    line.append(Paragraph(f'<font color="{colr}"><b>{_inline(cell)}</b></font>', S["cell"]))
+                elif len(rows[0]) > 2 and rows[0][c_i].strip().lower() in ("task", "risk"):
+                    line.append(Paragraph(f"<b>{_inline(cell)}</b>", S["cell"]))
+                else:
+                    line.append(Paragraph(_inline(cell), S["cell"]))
+            data.append(line)
+        t = Table(data, colWidths=widths, repeatRows=1)
         style = [
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"), ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
             ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5),
             ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
             ("LINEBELOW", (0, 0), (-1, -1), 0.4, RULE),
+            ("BACKGROUND", (0, 0), (-1, 0), ACCENT),
         ]
-        if header:
-            style += [("BACKGROUND", (0, 0), (-1, 0), ACCENT),
-                      ("VALIGN", (0, 0), (-1, 0), "MIDDLE")]
-            for r in range(2, len(data), 2):
-                style.append(("BACKGROUND", (0, r), (-1, r), BAND))
+        style += [("BACKGROUND", (0, r), (-1, r), BAND) for r in range(2, len(data), 2)]
         t.setStyle(TableStyle(style))
         return t
 
     story = []
+    title_text = "Project Report"
+    title_rule_pending = False
 
-    # ── Title block + project information ────────────────
-    story += [Paragraph(_p(info.get("title", "Project Report")), S["title"]),
-              Paragraph("Meeting analysis, task plan, effort estimation and risk assessment", S["subtitle"]),
-              HRFlowable(width="100%", thickness=2, color=ACCENT, spaceAfter=10)]
-    meta = [
-        [Paragraph("GENERATED", S["label"]), para(info.get("generated", ""), "value"),
-         Paragraph("PREPARED BY", S["label"]), para(info.get("user", ""), "value")],
-        [Paragraph("AI MODEL", S["label"]), para(info.get("model", ""), "value"),
-         Paragraph("TOOL", S["label"]), para("AI PM Assistant", "value")],
-    ]
-    mt = Table(meta, colWidths=[26 * mm, 59 * mm, 26 * mm, 59 * mm])
-    mt.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"),
-                            ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                            ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
-    story += [mt, Spacer(1, 6)]
-    status_rows = [[Paragraph("Workflow step", S["cellhead"]), Paragraph("Status", S["cellhead"])]]
-    for step, state in info.get("status", []):
-        status_rows.append([para(step, "cell"), para(state, "cell")])
-    story += [grid(status_rows, [PAGE_W * 0.55, PAGE_W * 0.45])]
+    def close_title_block():
+        nonlocal title_rule_pending
+        if title_rule_pending:
+            story.append(HRFlowable(width="100%", thickness=2, color=ACCENT, spaceBefore=2, spaceAfter=4))
+            title_rule_pending = False
 
-    n = 0
-
-    # ── 1. Meeting analysis ──────────────────────────────
-    if (meeting or "").strip():
-        n += 1
-        story += heading(n, "Meeting Analysis")
-        for head, items in split_sections(meeting, MEETING_HEADINGS):
-            block = [Paragraph(_p(head), S["h2"])]
-            if "action" in head.lower() and items:
-                rows = [[Paragraph("Action", S["cellhead"]), Paragraph("Owner", S["cellhead"])]]
-                for it in items:
-                    task, owner = split_action_item(it)
-                    rows.append([para(task, "cell"), para(owner or "Not specified", "cell")])
-                story += block + [grid(rows, [PAGE_W * 0.68, PAGE_W * 0.32])]
-            else:
-                if not items:
-                    items = ["Not specified"]
-                story += block + [bullet(it) for it in items]
-
-    # ── 2. Tasks ─────────────────────────────────────────
-    if (tasks_text or "").strip():
-        n += 1
-        story += heading(n, "Task & Project Plan")
-        if tasks_df is not None and not tasks_df.empty:
-            df = tasks_df.fillna("")
-            for col in TASK_LABELS:
-                if col not in df.columns:
-                    df[col] = ""
-            rows = [[Paragraph(h, S["cellhead"]) for h in
-                     ["#", "Task", "Priority", "Type", "Dependencies", "Assignee"]]]
-            for i, r in enumerate(df.itertuples(index=False), start=1):
-                rec = {c: v for c, v in zip(df.columns, r)}
-                name = f"<b>{_p(rec['Name'] or 'Not specified')}</b>"
-                if rec["Description"]:
-                    name += f"<br/>{_p(rec['Description'])}"
-                rows.append([para(str(i), "cell"), Paragraph(name, S["cell"]),
-                             para(rec["Priority"] or "-", "cell"), para(rec["Type"] or "-", "cell"),
-                             para(rec["Dependencies"] or "-", "cell"),
-                             para(rec["Assignee"] or "-", "cell")])
-            w = [7 * mm, 60 * mm, 17 * mm, 23 * mm, 33 * mm, 30 * mm]
-            story.append(grid(rows, w))
+    for block in parse_draft(draft):
+        kind = block[0]
+        if kind not in ("meta", "subtitle"):
+            close_title_block()
+        if kind == "title":
+            title_text = block[1]
+            story += [Paragraph(_inline(block[1]), S["title"])]
+            title_rule_pending = True
+        elif kind == "subtitle":
+            story += [Paragraph(_inline(block[1]), S["subtitle"])]
+        elif kind == "meta":
+            story += [Paragraph(f"<font color='#6B7280'>{_inline(block[1])}:</font> <b>{_inline(block[2])}</b>", S["meta"])]
+        elif kind == "h1":
+            rule = HRFlowable(width="100%", thickness=0.8, color=ACCENT, spaceBefore=0, spaceAfter=6)
+            rule.keepWithNext = 1
+            story += [Paragraph(_inline(block[1]), S["h1"]), rule]
+        elif kind == "h2":
+            story += [Paragraph(_inline(block[1]), S["h2"])]
+        elif kind == "bullet":
+            story += [Paragraph(_inline(block[1]), S["bullet"], bulletText="\u2022")]
+        elif kind == "table":
+            story += [table(block[1]), Spacer(1, 4)]
         else:
-            story += [bullet(strip_bullet(l)) for l in tasks_text.splitlines() if l.strip()]
+            story += [Paragraph(_inline(block[1]), S["body"])]
+    close_title_block()
+    if not story:
+        story = [Paragraph("Project Report", S["title"])]
 
-    # ── 3. Effort ────────────────────────────────────────
-    if (effort_text or "").strip():
-        n += 1
-        story += heading(n, "Effort Estimation")
-        if effort_df is not None and not effort_df.empty:
-            df = effort_df.fillna("")
-            cols = ["Name", "Hours", "Rate", "Total Cost", "Complexity", "Contingency",
-                    "Final Cost", "Assigned Role"]
-            for col in cols:
-                if col not in df.columns:
-                    df[col] = ""
-            heads = ["Task", "Hours", "Rate", "Total cost", "Complexity", "Contingency",
-                     "Final cost", "Role"]
-            rows = [[Paragraph(h, S["cellhead"]) for h in heads]]
-            for _, r in df.iterrows():
-                rows.append([para(r[c] or "-", "cell") for c in cols])
-            w = [30 * mm, 12 * mm, 17 * mm, 19 * mm, 22 * mm, 24 * mm, 19 * mm, 27 * mm]
-            story.append(grid(rows, w))
-            notes = non_field_lines(effort_text, EFFORT_LABELS)
-            if notes:
-                story += [Paragraph("Assumptions and notes", S["h2"])]
-                story += [bullet(x) for x in notes]
-        else:
-            story += [bullet(strip_bullet(l)) for l in effort_text.splitlines() if l.strip()]
-
-    # ── 4. Risk analysis ─────────────────────────────────
-    if (risks or "").strip():
-        n += 1
-        story += heading(n, "Risk Analysis")
-        for head, items in split_sections(risks):
-            story.append(Paragraph(_p(head), S["h2"]))
-            story += [bullet(it) for it in (items or ["Not specified"])]
-
-    # ── page furniture ───────────────────────────────────
     class _Numbered(rl_canvas.Canvas):
         def __init__(self, *a, **k):
             super().__init__(*a, **k)
@@ -434,20 +638,19 @@ def build_pdf(info: dict, meeting: str, tasks_df: pd.DataFrame, tasks_text: str,
 
         def _furniture(self, total):
             self.saveState()
-            w, h = A4
+            w, _ = A4
             self.setStrokeColor(RULE)
             self.setLineWidth(0.5)
             self.line(20 * mm, 14 * mm, w - 20 * mm, 14 * mm)
             self.setFont("Helvetica", 8)
             self.setFillColor(MUTED)
-            self.drawString(20 * mm, 9.5 * mm, _pdf_safe(info.get("title", "Project Report")))
+            self.drawString(20 * mm, 9.5 * mm, _pdf_safe(title_text))
             self.drawRightString(w - 20 * mm, 9.5 * mm, f"Page {self._pageNumber} of {total}")
             self.restoreState()
 
     out = BytesIO()
     doc = SimpleDocTemplate(out, pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm,
                             topMargin=18 * mm, bottomMargin=20 * mm,
-                            title=_pdf_safe(info.get("title", "Project Report")),
-                            author="AI PM Assistant")
+                            title=_pdf_safe(title_text), author="")
     doc.build(story, canvasmaker=_Numbered)
     return out.getvalue()

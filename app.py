@@ -20,7 +20,7 @@ from meeting_analysis import summarize_meeting, read_uploaded_file
 from risk_analysis import analyze_risk, read_uploaded_file as risk_read_file
 from task_extraction import extract_tasks
 from effort_estimation import estimate_effort
-from project_report import build_excel, build_pdf, strip_bullet
+from project_report import build_excel, build_pdf, build_report_draft, strip_bullet
 
 import pandas as pd
 from io import BytesIO
@@ -893,27 +893,15 @@ def _workflow_excel():
     )
 
 
-def _workflow_pdf():
+def _report_sources(wf):
+    return "\n\x00".join(wf[k] for k in ("meeting_report", "tasks_review", "effort_report", "risk_report"))
+
+
+def _build_report_draft():
+    """Editable report text built from the current workflow results."""
     wf = _wf()
-    p = _wf_progress(wf)
-    def label(has, done_text, partial_text):
-        return done_text if has == 2 else (partial_text if has == 1 else "Not completed")
-    status = [
-        ("Meeting Analysis", label(2 if p[0] else (1 if wf["meeting_report"].strip() else 0), "Confirmed", "Generated, not confirmed")),
-        ("Task & Project Planner", label(2 if p[1] else (1 if wf["tasks_review"].strip() else 0), "Approved", "Generated, not approved")),
-        ("Effort Estimation", label(2 if wf["effort_report"].strip() else 0, "Generated", "")),
-        ("Risk Analysis", label(2 if wf["risk_report"].strip() else 0, "Generated", "")),
-    ]
-    user = st.session_state.get("user") or {}
-    info = {
-        "title": "Project Report",
-        "generated": datetime.now().strftime("%d %B %Y, %H:%M"),
-        "model": st.session_state.get("model_name", ""),
-        "user": user.get("username", ""),
-        "status": status,
-    }
-    return build_pdf(
-        info, wf["meeting_report"],
+    return build_report_draft(
+        wf["prepared_by"], wf["meeting_report"],
         parse_tasks_to_df(wf["tasks_review"]), wf["tasks_review"],
         parse_effort_to_df(wf["effort_report"]), wf["effort_report"],
         wf["risk_report"],
@@ -931,11 +919,13 @@ _WF_DEFAULTS = {
     "meeting_report": "", "meeting_confirmed": "",
     "tasks_generated": "", "tasks_review": "", "tasks_confirmed": "",
     "effort_report": "", "risk_report": "", "reports_downloaded": False,
+    "prepared_by": "", "report_draft": "", "report_confirmed": "", "report_sources": "",
 }
 _WF_WIDGETS = {
     "meeting_source": "wf_meeting_source", "meeting_report": "wf_meeting_report",
     "tasks_review": "wf_tasks_review", "effort_report": "wf_effort_report",
     "risk_report": "wf_risk_report",
+    "prepared_by": "wf_prepared_by", "report_draft": "wf_report_draft",
 }
 
 
@@ -1015,9 +1005,11 @@ def _clear_project_workflow():
     """Reset workflow state in a Streamlit callback before widgets are rebuilt."""
     wf = _wf()
     for k, v in _WF_DEFAULTS.items():
-        wf[k] = v
-    for key in _WF_WIDGETS.values():
-        st.session_state[key] = ""
+        if k != "prepared_by":  # the name of the person using the app is not project data
+            wf[k] = v
+    for name, key in _WF_WIDGETS.items():
+        if name != "prepared_by":
+            st.session_state[key] = ""
     f = st.session_state.get("wf_meeting_file")
     st.session_state["wf_last_file_id"] = _file_id(f) if f else None
     _wf_save()
@@ -1221,22 +1213,51 @@ def render_project_workspace():
 
     # ── 04 – Reports ─────────────────────────────────────
     with st.container(border=True):
-        _step_header("04 – Reports")
-        st.write("Download the collected workflow outputs as an Excel workbook or a PDF report.")
+        prepare = _step_header("04 – Reports", "Prepare Report", "wf_prepare_report")
         ready = any(wf[k].strip() for k in ["meeting_report", "tasks_review", "effort_report", "risk_report"])
+        st.write("Prepare the report, review and edit its full content, then confirm it to download the PDF. "
+                 "The Excel workbook can be downloaded at any time.")
+        st.text_input("Prepared by (optional — shown on the first page of the report)", key="wf_prepared_by",
+                      placeholder="Your name", on_change=_wf_edit, args=("prepared_by",))
+        if prepare:
+            if not ready:
+                st.warning("Complete at least one workflow step first.")
+            else:
+                _wf_set("report_draft", _build_report_draft(), save=False)
+                wf["report_confirmed"] = ""
+                wf["report_sources"] = _report_sources(wf)
+                _wf_save()
+                st.rerun()
+
         if ready:
-            out1, out2 = st.columns(2)
-            with out1:
-                st.download_button("Download project report (Excel)", data=_workflow_excel(),
-                                   file_name="AI_PM_Project_Report.xlsx",
-                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                   on_click=_wf_mark_downloaded, key="wf_dl_xlsx")
-            with out2:
-                st.download_button("Download project report (PDF)", data=_workflow_pdf(),
+            st.download_button("Download project report (Excel)", data=_workflow_excel(),
+                               file_name="AI_PM_Project_Report.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               on_click=_wf_mark_downloaded, key="wf_dl_xlsx")
+
+        if wf["report_draft"]:
+            if wf["report_sources"] != _report_sources(wf):
+                st.warning("The workflow results changed after this report was prepared. Click Prepare Report to "
+                           "rebuild it (manual edits made below will be replaced).")
+            tab_edit, tab_preview = st.tabs(["Edit report", "Preview"])
+            with tab_edit:
+                st.text_area("Report content — this is exactly what the PDF will contain", key="wf_report_draft",
+                             height=520, on_change=_wf_edit, args=("report_draft",))
+                st.caption("Formatting: `## Section`, `### Subsection`, `- bullet`, `**bold**`, and tables written as "
+                           "`| col | col |` rows.")
+            with tab_preview:
+                st.markdown(st.session_state.get("wf_report_draft", wf["report_draft"]))
+            st.button("✔ Confirm report", key="wf_confirm_report", type="primary",
+                      on_click=_wf_confirm, args=("report_draft", "report_confirmed"))
+            if wf["report_confirmed"].strip() and wf["report_confirmed"].strip() == wf["report_draft"].strip():
+                st.success("Report confirmed. You can now download the PDF.")
+                st.download_button("⬇ Download report (PDF)", data=build_pdf(wf["report_confirmed"]),
                                    file_name="AI_PM_Project_Report.pdf", mime="application/pdf",
                                    on_click=_wf_mark_downloaded, key="wf_dl_pdf")
-        else:
-            st.caption("Complete at least one workflow step to prepare an export.")
+            elif wf["report_confirmed"].strip():
+                st.warning("You changed the report after confirming it. Click Confirm report again to download the PDF.")
+            else:
+                st.info("Review and edit the report, then click Confirm report to enable the PDF download.")
 
     st.button(
         "Start a new project / clear workflow",
