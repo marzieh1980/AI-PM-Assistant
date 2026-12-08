@@ -20,10 +20,25 @@ from datetime import datetime
 _PERSISTENCE_FLAG = os.environ.get("AIPM_PERSISTENCE", "true").lower()
 PERSISTENCE = _PERSISTENCE_FLAG not in ("0", "false", "no")
 
+
+def _is_streamlit_cloud() -> bool:
+    """Detect Streamlit Community Cloud without changing explicit local configuration."""
+    if os.environ.get("STREAMLIT_CLOUD", "").lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("STREAMLIT_SHARING_MODE", "").lower() in ("1", "true", "yes"):
+        return True
+    return os.path.abspath(__file__).replace("\\", "/").startswith("/mount/src/")
+
+
 if PERSISTENCE:
-    DB_PATH = os.environ.get(
-        "AIPM_DB_PATH", os.path.join(os.path.dirname(__file__), "aipm_data.db")
-    )
+    configured_db_path = os.environ.get("AIPM_DB_PATH", "").strip()
+    if configured_db_path:
+        DB_PATH = configured_db_path
+    elif _is_streamlit_cloud():
+        DB_PATH = "/tmp/aipm_data.db"
+    else:
+        DB_PATH = os.path.join(os.path.dirname(__file__), "aipm_data.db")
+
     _DB_URI = False
     _db_parent = os.path.dirname(os.path.abspath(DB_PATH))
     if _db_parent:
